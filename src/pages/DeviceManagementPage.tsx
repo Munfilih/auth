@@ -19,6 +19,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import {
   Activity,
+  Ban,
   Clock3,
   Cpu,
   History,
@@ -31,10 +32,13 @@ import {
 import type {
   DemoRequest,
   DemoSystemActivity,
+  DemoSystemInfo,
   DeviceHistoryEntry,
   DeviceLicenseHistoryEntry,
   DeviceRegistrationLicense,
+  DiscoveredDeviceRecord,
   HardwareInfo,
+  AdminAdditionalSystemItem,
   RegisterDeviceInput,
   RegisterDeviceResult,
   RegisteredBusiness,
@@ -47,9 +51,10 @@ import { RegisterDeviceModal } from '../components/RegisterDeviceModal';
 
 const { Text, Title } = Typography;
 
-const DEVICE_SECTIONS = ['all', 'registered', 'demo', 'pending'] as const;
+const DEVICE_SECTIONS = ['all', 'active', 'registered', 'additional', 'demo', 'inactive'] as const;
 type DeviceSection = (typeof DEVICE_SECTIONS)[number];
 type RegistrationStatus = 'active' | 'pending_activation' | 'not_registered';
+type DeviceCategory = 'registered' | 'additional' | 'demo' | 'other';
 
 interface DeviceRecord {
   systemCode: string;
@@ -58,14 +63,20 @@ interface DeviceRecord {
   appVersion: string;
   licenseNumber?: string;
   isRegistered: boolean;
+  onHold?: boolean;
+  category: DeviceCategory;
   registrationStatus: RegistrationStatus;
   blocked: boolean;
   registeredAt: string | null;
   activatedAt: string | null;
   firstActivatedAt: string | null;
+  lastLoggedInAt: string | null;
+  systemInfo?: DemoSystemInfo;
   deviceHistory: DeviceHistoryEntry[];
   licenseHistory: DeviceLicenseHistoryEntry[];
   demoRequest?: DemoRequest;
+  additionalSystem?: AdminAdditionalSystemItem;
+  discovered?: DiscoveredDeviceRecord;
 }
 
 interface RegisterDeviceTarget {
@@ -75,8 +86,10 @@ interface RegisterDeviceTarget {
 
 interface DeviceManagementPageProps {
   businesses: RegisteredBusiness[];
+  additionalSystems: AdminAdditionalSystemItem[];
   demoRequests: DemoRequest[];
   blockedSystemCodes: string[];
+  discoveredDevices?: DiscoveredDeviceRecord[];
   loading: boolean;
   onLoadActivity: (systemCode: string) => Promise<DemoSystemActivity>;
   onToggleBlock: (systemCode: string, blocked: boolean) => Promise<void>;
@@ -107,11 +120,46 @@ function formatBytes(bytes: number): string {
   return `${amount.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
 }
 
-function demoDeviceStatus(request: DemoRequest | undefined): string {
-  if (!request) return 'Unknown';
-  if (request.deactivatedAt) return 'Deactivated';
-  if (request.expiresAt && Date.parse(request.expiresAt) <= Date.now()) return 'Expired';
-  return 'Active';
+function demoDeviceStatus(request: DemoRequest | undefined, discovered?: DiscoveredDeviceRecord): string {
+  if (request) {
+    if (request.deactivatedAt) return 'Deactivated';
+    if (request.status === 'pending') return 'Pending Approval';
+    if (request.status === 'rejected') return 'Rejected';
+    if (request.status === 'approved' && !request.keyUsed) return 'Awaiting Activation';
+    if (request.expiresAt && Date.parse(request.expiresAt) <= Date.now()) return 'Expired';
+    return 'Active';
+  }
+  if (discovered) {
+    if (discovered.revoked) return 'Deactivated';
+    if (discovered.expiresAt) {
+      return Date.parse(discovered.expiresAt) <= Date.now() ? 'Expired' : 'Active';
+    }
+    return 'Inactive';
+  }
+  return 'Inactive';
+}
+
+function getDeviceStatus(device: DeviceRecord): string {
+  if (device.category === 'additional' && device.additionalSystem) {
+    if (device.additionalSystem.status === 'blocked') return 'Blocked';
+    if (device.onHold) return 'On Hold';
+    if (device.additionalSystem.status === 'active') return 'Active';
+    if (device.additionalSystem.status === 'pending_activation') return 'Awaiting Activation';
+    return 'Pending Approval';
+  }
+  if (device.category === 'additional') {
+    return demoDeviceStatus(device.demoRequest, device.discovered);
+  }
+  if (device.isRegistered) {
+    if (device.onHold) return 'On Hold';
+    return registrationLabel(device.registrationStatus);
+  }
+  return demoDeviceStatus(device.demoRequest, device.discovered);
+}
+
+function isDeviceActive(device: DeviceRecord): boolean {
+  if (device.blocked || device.onHold) return false;
+  return getDeviceStatus(device) === 'Active';
 }
 
 function registrationLabel(status: RegistrationStatus): string {
@@ -120,26 +168,55 @@ function registrationLabel(status: RegistrationStatus): string {
   return 'Not registered';
 }
 
+function registrationStatusLabel(device: DeviceRecord): string {
+  return device.category === 'additional' ? getDeviceStatus(device) : registrationLabel(device.registrationStatus);
+}
+
+function deviceTypeLabel(device: DeviceRecord): string {
+  if (device.category === 'additional') return 'Additional System';
+  if (device.category === 'registered') return 'Registered';
+  if (device.category === 'demo') return 'Demo';
+  return 'Unregistered';
+}
+
 function licenseLabel(device: DeviceRecord): string {
+  if (device.category === 'additional') return 'Additional System';
   if (device.isRegistered) return device.licenseNumber || 'Legacy License';
-  return device.demoRequest?.requestType === 'extension' ? 'Demo Extension' : 'Demo License';
+  if (device.category === 'demo') {
+    return device.demoRequest?.requestType === 'extension' ? 'Demo Extension' : 'Demo License';
+  }
+  return 'Unlicensed';
 }
 
 function buildDevices(
   businesses: RegisteredBusiness[],
+  additionalSystems: AdminAdditionalSystemItem[],
   demoRequests: DemoRequest[],
-  blockedSystemCodes: string[]
+  blockedSystemCodes: string[],
+  discoveredDevices: DiscoveredDeviceRecord[]
 ): DeviceRecord[] {
   const devices = new Map<string, DeviceRecord>();
   const blockedCodes = new Set(blockedSystemCodes.map((systemCode) => systemCode.trim().toUpperCase()));
-  const latestActivatedDemo = [...demoRequests]
-    .filter((request) => request.status === 'approved' && request.keyUsed)
-    .sort((left, right) => requestDate(right).localeCompare(requestDate(left)));
+  const discoveredByCode = new Map<string, DiscoveredDeviceRecord>();
+  discoveredDevices.forEach((record) => {
+    const code = record.systemCode.trim().toUpperCase();
+    if (code) discoveredByCode.set(code, record);
+  });
 
+  // Sort all demo requests newest-first (prioritize approved & keyUsed when timestamps tie)
+  const sortedDemoRequests = [...demoRequests].sort((left, right) => {
+    const dateDiff = requestDate(right).localeCompare(requestDate(left));
+    if (dateDiff !== 0) return dateDiff;
+    const rank = (r: DemoRequest) => (r.status === 'approved' && r.keyUsed ? 2 : r.status === 'approved' ? 1 : 0);
+    return rank(right) - rank(left);
+  });
+
+  // 1. All registered business devices (active, pending activation, on hold)
   businesses.forEach((business) => {
     business.systemCodes.forEach((system: RegisteredBusinessSystemCode) => {
       const systemCode = system.systemCode.trim().toUpperCase();
       if (!systemCode) return;
+      const discovered = discoveredByCode.get(systemCode);
       devices.set(systemCode, {
         systemCode,
         businessName: business.businessName,
@@ -147,11 +224,15 @@ function buildDevices(
         appVersion: business.appVersion,
         licenseNumber: business.licenseNumber,
         isRegistered: true,
+        onHold: business.onHold === true,
+        category: 'registered',
         registrationStatus: system.status,
         blocked: false,
         registeredAt: system.registeredAt,
         activatedAt: system.activatedAt,
         firstActivatedAt: system.firstActivatedAt || system.activatedAt,
+        lastLoggedInAt: discovered?.lastLoggedInAt || null,
+        systemInfo: discovered?.systemInfo,
         deviceHistory: system.deviceHistory,
         licenseHistory: system.licenseHistory.length
           ? system.licenseHistory
@@ -164,20 +245,30 @@ function buildDevices(
               expiresAt: null,
               endedAt: null,
             }],
+        discovered,
       });
     });
   });
 
-  latestActivatedDemo.forEach((request) => {
+  // 2. All demo requests (active, expired, deactivated, pending approval, awaiting activation, rejected)
+  sortedDemoRequests.forEach((request) => {
     const systemCode = request.systemCode.trim().toUpperCase();
     if (!systemCode) return;
+    const discovered = discoveredByCode.get(systemCode);
     const existing = devices.get(systemCode);
     if (existing) {
       if (!existing.demoRequest) {
         existing.demoRequest = request;
       }
+      if (!existing.lastLoggedInAt && request.lastLoggedInAt) {
+        existing.lastLoggedInAt = request.lastLoggedInAt;
+      }
+      if (!existing.systemInfo && request.systemInfo) {
+        existing.systemInfo = request.systemInfo;
+      }
       if (request.registeredSystem) {
         existing.isRegistered = true;
+        existing.category = 'registered';
         existing.registrationStatus =
           request.registrationStatus || existing.registrationStatus;
       }
@@ -186,32 +277,148 @@ function buildDevices(
 
     devices.set(systemCode, {
       systemCode,
-      businessName: request.requestedBy || 'Demo device',
+      businessName: request.businessName || request.requestedBy || 'Demo device',
       username: request.requestedBy,
-      appVersion: request.appVersion || request.registeredVersion || 'Standard',
+      appVersion: request.appVersion || request.registeredVersion || discovered?.appVersion || 'Standard',
       isRegistered: request.registeredSystem,
+      category: request.deviceKind === 'additional-system'
+        ? 'additional'
+        : request.registeredSystem ? 'registered' : 'demo',
       registrationStatus: request.registeredSystem
         ? request.registrationStatus || 'active'
         : 'not_registered',
       blocked: false,
       registeredAt: null,
-      activatedAt: request.redeemedAt,
-      firstActivatedAt: request.firstActivatedAt || request.redeemedAt,
-      deviceHistory: request.deviceHistory,
-      licenseHistory: request.licenseHistory,
+      activatedAt: request.redeemedAt || discovered?.activatedAt || null,
+      firstActivatedAt: request.firstActivatedAt || request.redeemedAt || discovered?.firstActivatedAt || null,
+      lastLoggedInAt: request.lastLoggedInAt || discovered?.lastLoggedInAt || null,
+      systemInfo: request.systemInfo || discovered?.systemInfo,
+      deviceHistory: request.deviceHistory.length ? request.deviceHistory : discovered?.deviceHistory || [],
+      licenseHistory: request.licenseHistory.length ? request.licenseHistory : discovered?.licenseHistory || [],
       demoRequest: request,
+      discovered,
+    });
+  });
+
+  const businessesById = new Map(businesses.map((business) => [business.id, business]));
+  additionalSystems.forEach((additionalSystem) => {
+    const systemCode = additionalSystem.clientSystemCode.trim().toUpperCase();
+    if (!systemCode) return;
+    const business = businessesById.get(additionalSystem.businessId);
+    const discovered = discoveredByCode.get(systemCode);
+    const existing = devices.get(systemCode);
+    if (existing) {
+      if (existing.category === 'registered') return;
+      existing.category = 'additional';
+      existing.isRegistered = false;
+      existing.additionalSystem = additionalSystem;
+      existing.businessName = additionalSystem.businessName;
+      existing.username = business?.username || existing.username;
+      existing.appVersion = business?.appVersion || existing.appVersion;
+      existing.licenseNumber = business?.licenseNumber || existing.licenseNumber;
+      existing.onHold = business?.onHold === true;
+      existing.registrationStatus =
+        additionalSystem.status === 'active' ? 'active' : 'pending_activation';
+      existing.blocked = additionalSystem.status === 'blocked';
+      existing.registeredAt = additionalSystem.requestedAt;
+      existing.activatedAt = additionalSystem.activatedAt;
+      existing.firstActivatedAt = additionalSystem.activatedAt;
+      existing.discovered = discovered || existing.discovered;
+      return;
+    }
+
+    devices.set(systemCode, {
+      systemCode,
+      businessName: additionalSystem.businessName,
+      username: business?.username || '',
+      appVersion: business?.appVersion || discovered?.appVersion || 'Standard',
+      licenseNumber: business?.licenseNumber,
+      isRegistered: false,
+      onHold: business?.onHold === true,
+      category: 'additional',
+      registrationStatus: additionalSystem.status === 'active' ? 'active' : 'pending_activation',
+      blocked: additionalSystem.status === 'blocked',
+      registeredAt: additionalSystem.requestedAt,
+      activatedAt: additionalSystem.activatedAt,
+      firstActivatedAt: additionalSystem.activatedAt,
+      lastLoggedInAt: discovered?.lastLoggedInAt || null,
+      systemInfo: discovered?.systemInfo,
+      deviceHistory: discovered?.deviceHistory || [],
+      licenseHistory: discovered?.licenseHistory || [],
+      additionalSystem,
+      discovered,
+    });
+  });
+
+  // 3. Any other discovered devices from telemetry or demoLicenses (inactive, revoked, unregistered)
+  discoveredByCode.forEach((discovered, systemCode) => {
+    if (devices.has(systemCode)) return;
+    const hasDemoLicense = Boolean(discovered.expiresAt || discovered.activatedAt || discovered.revoked);
+    devices.set(systemCode, {
+      systemCode,
+      businessName: discovered.systemInfo?.hostname || (hasDemoLicense ? 'Demo device' : 'Unregistered device'),
+      username: '',
+      appVersion: discovered.appVersion || 'Standard',
+      isRegistered: false,
+      category: hasDemoLicense ? 'demo' : 'other',
+      registrationStatus: 'not_registered',
+      blocked: false,
+      registeredAt: null,
+      activatedAt: discovered.activatedAt,
+      firstActivatedAt: discovered.firstActivatedAt,
+      lastLoggedInAt: discovered.lastLoggedInAt,
+      systemInfo: discovered.systemInfo,
+      deviceHistory: discovered.deviceHistory,
+      licenseHistory: discovered.licenseHistory,
+      discovered,
+    });
+  });
+
+  // 4. Any blocked system codes not yet present
+  blockedCodes.forEach((systemCode) => {
+    if (!systemCode || devices.has(systemCode)) return;
+    devices.set(systemCode, {
+      systemCode,
+      businessName: 'Blocked device',
+      username: '',
+      appVersion: 'Standard',
+      isRegistered: false,
+      category: 'other',
+      registrationStatus: 'not_registered',
+      blocked: true,
+      registeredAt: null,
+      activatedAt: null,
+      firstActivatedAt: null,
+      lastLoggedInAt: null,
+      deviceHistory: [],
+      licenseHistory: [],
     });
   });
 
   return [...devices.values()]
-    .map((device) => ({ ...device, blocked: blockedCodes.has(device.systemCode) }))
-    .sort((left, right) => left.businessName.localeCompare(right.businessName));
+    .map((device) => ({ ...device, blocked: device.blocked || blockedCodes.has(device.systemCode) }))
+    .sort((left, right) => {
+      const leftActive = isDeviceActive(left) ? 0 : 1;
+      const rightActive = isDeviceActive(right) ? 0 : 1;
+      if (leftActive !== rightActive) return leftActive - rightActive;
+      return left.businessName.localeCompare(right.businessName);
+    });
 }
 
 function statusColor(status: string): string {
   if (status === 'Active') return 'green';
-  if (status === 'Pending activation') return 'orange';
-  if (status === 'Expired' || status === 'Deactivated') return 'red';
+  if (status === 'Pending activation' || status === 'Pending Approval' || status === 'Awaiting Activation') {
+    return 'orange';
+  }
+  if (
+    status === 'Expired' ||
+    status === 'Deactivated' ||
+    status === 'Rejected' ||
+    status === 'On Hold' ||
+    status === 'Blocked'
+  ) {
+    return 'red';
+  }
   return 'default';
 }
 
@@ -269,8 +476,10 @@ function combineDeviceHistory(device: DeviceRecord): CombinedDeviceHistoryItem[]
 
 export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
   businesses,
+  additionalSystems,
   demoRequests,
   blockedSystemCodes,
+  discoveredDevices = [],
   loading,
   onLoadActivity,
   onToggleBlock,
@@ -290,14 +499,16 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
   const [registerDeviceTarget, setRegisterDeviceTarget] = useState<RegisterDeviceTarget | null>(null);
 
   const devices = useMemo(
-    () => buildDevices(businesses, demoRequests, blockedSystemCodes),
-    [businesses, demoRequests, blockedSystemCodes]
+    () => buildDevices(businesses, additionalSystems, demoRequests, blockedSystemCodes, discoveredDevices),
+    [businesses, additionalSystems, demoRequests, blockedSystemCodes, discoveredDevices]
   );
   const counts = useMemo(
     () => ({
-      registered: devices.filter((device) => device.isRegistered).length,
-      demo: devices.filter((device) => !device.isRegistered).length,
-      pending: devices.filter((device) => device.registrationStatus === 'pending_activation').length,
+      active: devices.filter((device) => isDeviceActive(device)).length,
+      registered: devices.filter((device) => device.category === 'registered').length,
+      additional: devices.filter((device) => device.category === 'additional').length,
+      demo: devices.filter((device) => device.category === 'demo').length,
+      inactive: devices.filter((device) => !isDeviceActive(device)).length,
     }),
     [devices]
   );
@@ -305,17 +516,24 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
   const filteredDevices = useMemo(() => {
     const query = search.trim().toLowerCase();
     return devices.filter((device) => {
-      if (section === 'registered' && !device.isRegistered) return false;
-      if (section === 'demo' && device.isRegistered) return false;
-      if (section === 'pending' && device.registrationStatus !== 'pending_activation') return false;
+      if (section === 'active' && !isDeviceActive(device)) return false;
+      if (section === 'registered' && device.category !== 'registered') return false;
+      if (section === 'additional' && device.category !== 'additional') return false;
+      if (section === 'demo' && device.category !== 'demo') return false;
+      if (section === 'inactive' && isDeviceActive(device)) return false;
       if (!query) return true;
       return [
         device.systemCode,
         device.businessName,
         device.username,
         device.appVersion,
+        getDeviceStatus(device),
+        deviceTypeLabel(device),
+        device.systemInfo?.hostname,
         device.demoRequest?.hardwareInfo?.hostname,
         device.demoRequest?.hardwareInfo?.deviceModel,
+        device.additionalSystem?.primarySystemCode,
+        device.additionalSystem?.terminalName,
       ].some((value) => value?.toLowerCase().includes(query));
     });
   }, [devices, search, section]);
@@ -368,12 +586,26 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
 
   const toggleSelectedDeviceBlock = async () => {
     if (!selectedDevice) return;
+    const nextBlocked = !selectedDevice.blocked;
     setBlockBusy(true);
     setBlockError('');
     try {
-      await onToggleBlock(selectedDevice.systemCode, !selectedDevice.blocked);
+      await onToggleBlock(selectedDevice.systemCode, nextBlocked);
       setSelectedDevice((current) => current
-        ? { ...current, blocked: !current.blocked }
+        ? {
+            ...current,
+            blocked: nextBlocked,
+            additionalSystem: current.additionalSystem
+              ? {
+                  ...current.additionalSystem,
+                  status: nextBlocked
+                    ? 'blocked'
+                    : current.additionalSystem.activatedAt
+                      ? 'active'
+                      : 'pending_activation',
+                }
+              : undefined,
+          }
         : current);
     } catch (error) {
       setBlockError(error instanceof Error ? error.message : 'Could not update the device block status.');
@@ -392,14 +624,22 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
     {
       title: 'Device Type',
       key: 'deviceType',
-      render: (_, device) => <Tag color={device.isRegistered ? 'purple' : 'blue'}>{device.isRegistered ? 'Registered' : 'Demo'}</Tag>,
+      render: (_, device) => (
+        <Tag color={
+          device.category === 'registered' ? 'purple'
+            : device.category === 'additional' ? 'cyan'
+              : device.category === 'demo' ? 'blue' : 'default'
+        }>
+          {deviceTypeLabel(device)}
+        </Tag>
+      ),
     },
     {
       title: 'Registration Status',
       key: 'registrationStatus',
       render: (_, device) => (
-        <Tag color={device.registrationStatus === 'active' ? 'green' : device.registrationStatus === 'pending_activation' ? 'orange' : 'default'}>
-          {registrationLabel(device.registrationStatus)}
+        <Tag color={statusColor(registrationStatusLabel(device))}>
+          {registrationStatusLabel(device)}
         </Tag>
       ),
     },
@@ -409,7 +649,7 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
       render: (_, device) => (
         device.isRegistered && device.licenseNumber
           ? <code style={{ color: '#6d28d9', fontWeight: 600 }}>{device.licenseNumber}</code>
-          : <Tag color={device.isRegistered ? 'default' : 'blue'}>{licenseLabel(device)}</Tag>
+          : <Tag color={device.category === 'demo' ? 'blue' : 'default'}>{licenseLabel(device)}</Tag>
       ),
     },
     {
@@ -421,9 +661,7 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
       title: 'Device Status',
       key: 'deviceStatus',
       render: (_, device) => {
-        const status = device.isRegistered
-          ? registrationLabel(device.registrationStatus)
-          : demoDeviceStatus(device.demoRequest);
+        const status = getDeviceStatus(device);
         return <Tag color={statusColor(status)}>{status}</Tag>;
       },
     },
@@ -439,30 +677,29 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
     {
       title: 'Last Login',
       key: 'lastLoggedInAt',
-      render: (_, device) => formatDate(device.demoRequest?.lastLoggedInAt),
+      render: (_, device) => formatDate(device.lastLoggedInAt || device.demoRequest?.lastLoggedInAt),
     },
   ];
 
   const sections = [
     { key: 'all', label: `All Devices (${devices.length})` },
+    { key: 'active', label: `Active (${counts.active})` },
     { key: 'registered', label: `Registered (${counts.registered})` },
+    { key: 'additional', label: `Additional Systems (${counts.additional})` },
     { key: 'demo', label: `Demo (${counts.demo})` },
-    { key: 'pending', label: `Pending Registration (${counts.pending})` },
+    { key: 'inactive', label: `Inactive / Other (${counts.inactive})` },
   ];
   const selectedHardware: HardwareInfo | undefined = selectedDevice?.demoRequest?.hardwareInfo;
-  const selectedSystemInfo = activity?.systemInfo || selectedDevice?.demoRequest?.systemInfo;
+  const selectedSystemInfo = activity?.systemInfo || selectedDevice?.systemInfo || selectedDevice?.demoRequest?.systemInfo;
   const selectedHistory = selectedDevice ? combineDeviceHistory(selectedDevice) : [];
-  const deviceStatus = selectedDevice
-    ? selectedDevice.isRegistered
-      ? registrationLabel(selectedDevice.registrationStatus)
-      : demoDeviceStatus(selectedDevice.demoRequest)
-    : '';
+  const deviceStatus = selectedDevice ? getDeviceStatus(selectedDevice) : '';
+  const selectedIsAdditionalSystem = selectedDevice?.category === 'additional';
 
   return (
     <div>
       <PageHeader
         title="Device Management"
-        subtitle="Review registered terminals and activated demo devices, including hardware and login history."
+        subtitle="Review all known devices — active, demo, inactive, pending, blocked, and unregistered systems."
         eyebrow="Device Operations"
         icon={MonitorCog}
         extra={
@@ -473,14 +710,17 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
       />
 
       <Row gutter={[16, 16]} style={{ marginBottom: 20 }}>
-        <Col xs={24} sm={8}>
+        <Col xs={24} sm={12} lg={6}>
           <StatCard title="Total Devices" value={devices.length} icon={Laptop} iconColor="#7c3aed" iconBg="#f5f3ff" onClick={() => setSection('all')} />
         </Col>
-        <Col xs={24} sm={8}>
-          <StatCard title="Registered" value={counts.registered} icon={ShieldCheck} iconColor="#059669" iconBg="#ecfdf5" onClick={() => setSection('registered')} />
+        <Col xs={24} sm={12} lg={6}>
+          <StatCard title="Active" value={counts.active} icon={ShieldCheck} iconColor="#059669" iconBg="#ecfdf5" onClick={() => setSection('active')} />
         </Col>
-        <Col xs={24} sm={8}>
-          <StatCard title="Demo Activated" value={counts.demo} icon={Users} iconColor="#0284c7" iconBg="#f0f9ff" onClick={() => setSection('demo')} />
+        <Col xs={24} sm={12} lg={6}>
+          <StatCard title="Demo" value={counts.demo} icon={Users} iconColor="#0284c7" iconBg="#f0f9ff" onClick={() => setSection('demo')} />
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <StatCard title="Inactive / Other" value={counts.inactive} icon={Ban} iconColor="#dc2626" iconBg="#fef2f2" onClick={() => setSection('inactive')} />
         </Col>
       </Row>
 
@@ -538,21 +778,39 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
                 <Descriptions.Item label="Business / Requester">{selectedDevice.businessName}</Descriptions.Item>
                 <Descriptions.Item label="POS Username">{selectedDevice.username || '—'}</Descriptions.Item>
                 <Descriptions.Item label="System Code"><code>{selectedDevice.systemCode}</code></Descriptions.Item>
-                <Descriptions.Item label="Device Type">{selectedDevice.isRegistered ? 'Registered' : 'Demo Activated'}</Descriptions.Item>
+                <Descriptions.Item label="Device Type">{deviceTypeLabel(selectedDevice)}</Descriptions.Item>
                 <Descriptions.Item label={selectedDevice.isRegistered ? 'License Number' : 'License'}>
                   {selectedDevice.isRegistered && selectedDevice.licenseNumber
                     ? <code>{selectedDevice.licenseNumber}</code>
                     : licenseLabel(selectedDevice)}
                 </Descriptions.Item>
-                <Descriptions.Item label="Activated Mode">
-                  <Tag color={selectedDevice.isRegistered ? 'green' : 'blue'}>
-                    {selectedDevice.isRegistered ? 'Licensed' : 'Demo'}
+                {selectedIsAdditionalSystem && (
+                  <>
+                    <Descriptions.Item label="Primary Server">
+                      <code>
+                        {selectedDevice.additionalSystem?.primarySystemCode ||
+                          selectedDevice.demoRequest?.primarySystemCode ||
+                          '—'}
+                      </code>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Terminal Name">
+                      {selectedDevice.additionalSystem?.terminalName ||
+                        selectedDevice.demoRequest?.terminalName ||
+                        '—'}
+                    </Descriptions.Item>
+                  </>
+                )}
+                <Descriptions.Item label={selectedIsAdditionalSystem ? 'System Role' : 'Activated Mode'}>
+                  <Tag color={selectedIsAdditionalSystem ? 'cyan' : selectedDevice.isRegistered ? 'green' : 'blue'}>
+                    {selectedIsAdditionalSystem
+                      ? 'Additional System'
+                      : selectedDevice.isRegistered ? 'Licensed' : 'Demo'}
                   </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label="Software Edition">{selectedDevice.appVersion}</Descriptions.Item>
                 <Descriptions.Item label="Registration Status">
-                  <Tag color={selectedDevice.registrationStatus === 'active' ? 'green' : selectedDevice.registrationStatus === 'pending_activation' ? 'orange' : 'default'}>
-                    {registrationLabel(selectedDevice.registrationStatus)}
+                  <Tag color={statusColor(registrationStatusLabel(selectedDevice))}>
+                    {registrationStatusLabel(selectedDevice)}
                   </Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label="Device Status">
@@ -572,7 +830,11 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
                     selectedDevice.demoRequest?.redeemedAt
                   )}
                 </Descriptions.Item>
-                <Descriptions.Item label="Demo Expiration">{formatDate(selectedDevice.demoRequest?.expiresAt)}</Descriptions.Item>
+                {!selectedIsAdditionalSystem && (
+                  <Descriptions.Item label="Demo Expiration">
+                    {formatDate(selectedDevice.demoRequest?.expiresAt)}
+                  </Descriptions.Item>
+                )}
                 <Descriptions.Item label="Last Login">
                   {formatDate(activity?.lastLoggedInAt || selectedDevice.demoRequest?.lastLoggedInAt)}
                 </Descriptions.Item>
@@ -608,7 +870,7 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
             <section>
               <Title level={5}>Device Actions</Title>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                {!selectedDevice.isRegistered && selectedDevice.demoRequest?.keyUsed && (
+                {!selectedDevice.isRegistered && !selectedIsAdditionalSystem && (
                   <Button
                     type="primary"
                     size="small"
@@ -616,11 +878,11 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
                     icon={<Plus size={14} />}
                     style={{ flex: '1 1 155px' }}
                     onClick={() => {
-                      const demoRequest = selectedDevice.demoRequest;
-                      if (!demoRequest) return;
                       setRegisterDeviceTarget({
                         systemCode: selectedDevice.systemCode,
-                        demoRequestId: demoRequest.id,
+                        ...(selectedDevice.demoRequest?.keyUsed
+                          ? { demoRequestId: selectedDevice.demoRequest.id }
+                          : {}),
                       });
                     }}
                   >
@@ -769,6 +1031,12 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
         open={Boolean(registerDeviceTarget)}
         onClose={() => setRegisterDeviceTarget(null)}
         demoRequests={demoRequests}
+        discoveredDevices={discoveredDevices}
+        excludedSystemCodes={[
+          ...businesses.flatMap((business) => business.systemCodes.map((entry) => entry.systemCode)),
+          ...additionalSystems.map((entry) => entry.clientSystemCode),
+          ...blockedSystemCodes,
+        ]}
         onLoadLicenses={onLoadRegistrationLicenses}
         onRegister={async (input) => {
           const result = await onRegisterDevice({
@@ -777,7 +1045,9 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({
               ? { demoRequestId: registerDeviceTarget.demoRequestId }
               : {}),
           });
-          if (result.convertedFromDemo) closeDevice();
+          if (result.convertedFromDemo || selectedDevice?.systemCode === result.systemCode) {
+            closeDevice();
+          }
           return result;
         }}
         initialSystemCode={registerDeviceTarget?.systemCode}

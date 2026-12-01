@@ -3,6 +3,7 @@ import { Alert, AutoComplete, Button, Form, Input, Modal, Select, Space, Tag, Ty
 import type {
   DemoRequest,
   DeviceRegistrationLicense,
+  DiscoveredDeviceRecord,
   RegisterDeviceInput,
   RegisterDeviceResult,
 } from '../types';
@@ -13,6 +14,8 @@ interface RegisterDeviceModalProps {
   open: boolean;
   onClose: () => void;
   demoRequests: DemoRequest[];
+  discoveredDevices?: DiscoveredDeviceRecord[];
+  excludedSystemCodes?: string[];
   onLoadLicenses: () => Promise<DeviceRegistrationLicense[]>;
   onRegister: (input: RegisterDeviceInput) => Promise<RegisterDeviceResult>;
   initialSystemCode?: string;
@@ -23,6 +26,8 @@ export const RegisterDeviceModal: React.FC<RegisterDeviceModalProps> = ({
   open,
   onClose,
   demoRequests = [],
+  discoveredDevices = [],
+  excludedSystemCodes = [],
   onLoadLicenses,
   onRegister,
   initialSystemCode,
@@ -33,11 +38,12 @@ export const RegisterDeviceModal: React.FC<RegisterDeviceModalProps> = ({
   const [licensesLoading, setLicensesLoading] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
-  const unavailableDemoCodes = new Set(
-    demoRequests
+  const unavailableDemoCodes = new Set([
+    ...excludedSystemCodes.map((code) => code.trim().toUpperCase()),
+    ...demoRequests
       .filter((request) => request.convertedToRegistered || request.registeredSystem)
-      .map((request) => request.systemCode.trim().toUpperCase())
-  );
+      .map((request) => request.systemCode.trim().toUpperCase()),
+  ]);
   const demoRequestByCode = new Map<string, DemoRequest>();
   [...demoRequests]
     .filter((request) =>
@@ -55,17 +61,67 @@ export const RegisterDeviceModal: React.FC<RegisterDeviceModalProps> = ({
       const code = request.systemCode.trim().toUpperCase();
       if (code && !demoRequestByCode.has(code)) demoRequestByCode.set(code, request);
     });
-  const demoSystemOptions = [...demoRequestByCode.entries()].map(([systemCode, request]) => ({
-    value: systemCode,
-    label: (
-      <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-        <Text strong>{systemCode}</Text>
-        <Text type="secondary">
-          {request.requestedBy} · {request.requestType === 'extension' ? 'Demo extension' : 'Demo'}
-        </Text>
-      </Space>
-    ),
-  }));
+
+  const unregisteredLabelByCode = new Map<string, string>();
+  [...demoRequests]
+    .filter((request) =>
+      request.deviceKind !== 'additional-system' &&
+      !request.convertedToRegistered &&
+      !request.registeredSystem &&
+      !unavailableDemoCodes.has(request.systemCode.trim().toUpperCase()) &&
+      !demoRequestByCode.has(request.systemCode.trim().toUpperCase())
+    )
+    .forEach((request) => {
+      const code = request.systemCode.trim().toUpperCase();
+      if (code && !unregisteredLabelByCode.has(code)) {
+        unregisteredLabelByCode.set(
+          code,
+          `${request.requestedBy || 'POS Device'} · ${request.status === 'pending' ? 'Pending demo' : 'Unregistered'}`
+        );
+      }
+    });
+  [...discoveredDevices]
+    .sort((left, right) =>
+      (right.lastStatusCheckAt || right.lastLoggedInAt || '')
+        .localeCompare(left.lastStatusCheckAt || left.lastLoggedInAt || '')
+    )
+    .forEach((device) => {
+      const code = device.systemCode.trim().toUpperCase();
+      if (
+        code &&
+        !unavailableDemoCodes.has(code) &&
+        !demoRequestByCode.has(code) &&
+        !unregisteredLabelByCode.has(code)
+      ) {
+        unregisteredLabelByCode.set(
+          code,
+          `${device.systemInfo?.hostname || 'Online POS'} · Unregistered device`
+        );
+      }
+    });
+
+  const demoSystemOptions = [
+    ...[...demoRequestByCode.entries()].map(([systemCode, request]) => ({
+      value: systemCode,
+      label: (
+        <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+          <Text strong>{systemCode}</Text>
+          <Text type="secondary">
+            {request.requestedBy} · {request.requestType === 'extension' ? 'Demo extension' : 'Demo'}
+          </Text>
+        </Space>
+      ),
+    })),
+    ...[...unregisteredLabelByCode.entries()].map(([systemCode, detail]) => ({
+      value: systemCode,
+      label: (
+        <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+          <Text strong>{systemCode}</Text>
+          <Text type="secondary">{detail}</Text>
+        </Space>
+      ),
+    })),
+  ];
 
   useEffect(() => {
     if (!open) return;
@@ -165,15 +221,15 @@ export const RegisterDeviceModal: React.FC<RegisterDeviceModalProps> = ({
         <Form.Item
           name="systemCode"
           label="System Code"
-          extra={demoRequestByCode.size
-            ? 'Type a system code to find a matching activated demo device.'
+          extra={demoSystemOptions.length
+            ? 'Type or select a discovered POS or activated demo system code.'
             : undefined}
           normalize={(value: string) => value.toUpperCase()}
           rules={[
             { required: true, message: 'Enter the device system code.' },
             {
-              pattern: /^(?:\d{10}|APT(?:-[A-Z0-9]{4}){5})$/i,
-              message: 'Enter a valid 10-digit or APT system code.',
+              pattern: /^(?:\d{10}|\d{12}|APT(?:-[A-Z0-9]{4}){5})$/i,
+              message: 'Enter a valid 12-digit, 10-digit, or APT system code.',
             },
           ]}
         >
@@ -187,7 +243,7 @@ export const RegisterDeviceModal: React.FC<RegisterDeviceModalProps> = ({
             <Input
               maxLength={28}
               readOnly={Boolean(initialSystemCode)}
-              placeholder="e.g. 1029384756 or APT-XXXX-XXXX-XXXX-XXXX-XXXX"
+              placeholder="e.g. 123456789012, 1029384756, or APT-XXXX-XXXX-XXXX-XXXX-XXXX"
             />
           </AutoComplete>
         </Form.Item>

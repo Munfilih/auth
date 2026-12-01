@@ -11,8 +11,10 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type {
+  AdminAdditionalSystemItem,
   DeviceRegistrationLicense,
   DemoRequest,
+  DiscoveredDeviceRecord,
   RegisterDeviceInput,
   RegisterDeviceResult,
   RegisteredBusiness,
@@ -32,7 +34,10 @@ function formatDate(value: string | null): string {
 
 interface DashboardPageProps {
   registeredBusinesses: RegisteredBusiness[];
+  additionalSystems?: AdminAdditionalSystemItem[];
   demoRequests: DemoRequest[];
+  blockedSystemCodes?: string[];
+  discoveredDevices?: DiscoveredDeviceRecord[];
   loadingData: boolean;
   onNavigate: (tab: 'registered' | 'demo' | 'demo-requests') => void;
   onRegisterBusiness: () => void;
@@ -44,7 +49,10 @@ interface DashboardPageProps {
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   registeredBusinesses,
+  additionalSystems = [],
   demoRequests,
+  blockedSystemCodes = [],
+  discoveredDevices = [],
   loadingData,
   onNavigate,
   onRegisterBusiness,
@@ -315,6 +323,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         open={registerDeviceOpen}
         onClose={() => setRegisterDeviceOpen(false)}
         demoRequests={demoRequests}
+        discoveredDevices={discoveredDevices}
+        excludedSystemCodes={[
+          ...registeredBusinesses.flatMap((business) => business.systemCodes.map((entry) => entry.systemCode)),
+          ...additionalSystems.map((entry) => entry.clientSystemCode),
+          ...blockedSystemCodes,
+        ]}
         onLoadLicenses={onLoadRegistrationLicenses}
         onRegister={onRegisterDevice}
       />

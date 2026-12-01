@@ -102,7 +102,9 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
   if (!request) return null;
 
   const hardware = request.hardwareInfo;
-  const canEditConfiguration = request.status === 'approved' && !request.registeredSystem;
+  const isAdditionalSystem = request.deviceKind === 'additional-system';
+  const canEditConfiguration =
+    request.status === 'approved' && !request.registeredSystem && !isAdditionalSystem;
 
   return (
     <Drawer
@@ -125,10 +127,12 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
             </div>
             <div>
               <span style={{ fontSize: 11, fontWeight: 700, color: '#7c3aed', letterSpacing: '0.06em', textTransform: 'uppercase', display: 'block' }}>
-                DEMO LICENSE REQUEST
+                {isAdditionalSystem ? 'ADDITIONAL SYSTEM DEVICE REQUEST' : 'DEMO LICENSE REQUEST'}
               </span>
               <span style={{ fontSize: 16, fontWeight: 700, color: '#0f172a' }}>
-                {request.requestType === 'extension' ? 'Extension Request' : 'Initial Activation'}
+                {isAdditionalSystem
+                  ? 'Connected Additional System'
+                  : request.requestType === 'extension' ? 'Extension Request' : 'Initial Activation'}
               </span>
             </div>
           </div>
@@ -156,8 +160,12 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
                 Approve
               </Button>
               <Popconfirm
-                title="Reject demo request?"
-                description="Are you sure you want to reject this demo request?"
+                title={isAdditionalSystem ? 'Reject additional system request?' : 'Reject demo request?'}
+                description={
+                  isAdditionalSystem
+                    ? 'Are you sure you want to reject this additional system device request?'
+                    : 'Are you sure you want to reject this demo request?'
+                }
                 onConfirm={() => onReject(request)}
                 okText="Reject"
                 okButtonProps={{ danger: true }}
@@ -175,7 +183,11 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
       {/* Issued Key Banner */}
       {issuedKey && (
         <Alert
-          message={request.keyUsed ? 'Current Demo License Key' : 'Demo License Key Ready'}
+          message={
+            isAdditionalSystem
+              ? request.keyUsed ? 'Additional System Device Key' : 'Additional System Device Key Ready'
+              : request.keyUsed ? 'Current Demo License Key' : 'Demo License Key Ready'
+          }
           description={
             <div style={{ marginTop: 6 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -201,9 +213,13 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
                 </Button>
               </div>
               <Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
-                {request.keyUsed
-                  ? 'This key was used to activate the current demo system.'
-                  : 'Share this key with the applicant to activate aptPOS demo access.'}
+                {isAdditionalSystem
+                  ? request.keyUsed
+                    ? 'This key was used to connect the additional system to its Primary Server.'
+                    : 'Share this 16-digit key with the additional system to connect it to the Primary Server.'
+                  : request.keyUsed
+                    ? 'This key was used to activate the current demo system.'
+                    : 'Share this key with the applicant to activate aptPOS demo access.'}
               </Text>
             </div>
           }
@@ -214,8 +230,12 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
       )}
       {request.status === 'approved' && !issuedKey && (
         <Alert
-          message="Demo key is unavailable"
-          description="Regenerate the key to create a new copyable key for this system."
+          message={isAdditionalSystem ? 'Device key is unavailable' : 'Demo key is unavailable'}
+          description={
+            isAdditionalSystem
+              ? 'Regenerate the 16-digit device key to create a new copyable key.'
+              : 'Regenerate the key to create a new copyable key for this system.'
+          }
           type="info"
           showIcon
           style={{ marginBottom: 20, borderRadius: 8 }}
@@ -237,9 +257,20 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
         <Descriptions.Item label="Requested By">
           <strong>{request.requestedBy}</strong>
         </Descriptions.Item>
+        {isAdditionalSystem && (
+          <>
+            <Descriptions.Item label="Business">{request.businessName || '—'}</Descriptions.Item>
+            <Descriptions.Item label="Primary Server">
+              <code>{request.primarySystemCode || '—'}</code>
+            </Descriptions.Item>
+            <Descriptions.Item label="Terminal Name">{request.terminalName || '—'}</Descriptions.Item>
+          </>
+        )}
         <Descriptions.Item label="Request Type">
-          <Tag color={request.requestType === 'extension' ? 'orange' : 'blue'}>
-            {request.requestType === 'extension' ? 'Extension' : 'Initial Activation'}
+          <Tag color={isAdditionalSystem ? 'purple' : request.requestType === 'extension' ? 'orange' : 'blue'}>
+            {isAdditionalSystem
+              ? 'Additional System'
+              : request.requestType === 'extension' ? 'Extension' : 'Initial Activation'}
           </Tag>
         </Descriptions.Item>
         <Descriptions.Item label="Software Version">
@@ -257,21 +288,23 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
         <Descriptions.Item label="Requested At">
           {formatDate(request.requestedAt)}
         </Descriptions.Item>
-        <Descriptions.Item label="Expires At">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span>{formatDate(request.expiresAt)}</span>
-            {request.status === 'approved' && !request.registeredSystem && (
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: 0 }}
-                onClick={() => onChangeExpiry(request)}
-              >
-                Change
-              </Button>
-            )}
-          </div>
-        </Descriptions.Item>
+        {!isAdditionalSystem && (
+          <Descriptions.Item label="Expires At">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>{formatDate(request.expiresAt)}</span>
+              {request.status === 'approved' && !request.registeredSystem && (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0 }}
+                  onClick={() => onChangeExpiry(request)}
+                >
+                  Change
+                </Button>
+              )}
+            </div>
+          </Descriptions.Item>
+        )}
         <Descriptions.Item label="Reviewed At">
           {request.reviewedAt ? formatDate(request.reviewedAt) : 'Pending review'}
         </Descriptions.Item>
@@ -450,62 +483,80 @@ export const DemoRequestDetailDrawer: React.FC<DemoRequestDetailDrawerProps> = (
       {/* Dangerous & Management Actions */}
       <div>
         <Text style={{ fontSize: 12, fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.06em', display: 'block', marginBottom: 12 }}>
-          License Actions
+          {isAdditionalSystem ? 'Device Actions' : 'License Actions'}
         </Text>
 
         <Space wrap direction="horizontal" size={8}>
-          {request.status === 'rejected' && request.deactivatedAt && (
-            <Popconfirm
-              title="Reactivate Demo?"
-              description="This restores the demo request and creates a new activation key."
-              onConfirm={() => onReactivate(request)}
-              okText="Reactivate"
-              cancelText="Cancel"
-            >
-              <Button
-                type="primary"
-                icon={<CheckCircle size={14} />}
-                onClick={(event) => event.stopPropagation()}
-                loading={busy}
-              >
-                Reactivate Demo
-              </Button>
-            </Popconfirm>
-          )}
-          {request.status === 'approved' && (
-            <>
-              <Button
-                icon={<Clock size={14} />}
-                onClick={() => onExtend(request)}
-                loading={busy}
-              >
-                Extend Demo (+Days)
-              </Button>
-
+          {isAdditionalSystem ? (
+            request.status === 'approved' && !request.keyUsed && (
               <Popconfirm
-                title="Regenerate Demo Key?"
-                description="This issues a new demo key and invalidates previously generated unredeemed keys."
+                title="Regenerate Device Key?"
+                description="This issues a new 16-digit key and invalidates the previous key."
                 onConfirm={() => onRegenerateKey(request)}
                 okText="Regenerate"
                 cancelText="Cancel"
               >
                 <Button icon={<RefreshCw size={14} />} loading={busy}>
-                  Regenerate Key
+                  Regenerate Device Key
                 </Button>
               </Popconfirm>
+            )
+          ) : (
+            <>
+              {request.status === 'rejected' && request.deactivatedAt && (
+                <Popconfirm
+                  title="Reactivate Demo?"
+                  description="This restores the demo request and creates a new activation key."
+                  onConfirm={() => onReactivate(request)}
+                  okText="Reactivate"
+                  cancelText="Cancel"
+                >
+                  <Button
+                    type="primary"
+                    icon={<CheckCircle size={14} />}
+                    onClick={(event) => event.stopPropagation()}
+                    loading={busy}
+                  >
+                    Reactivate Demo
+                  </Button>
+                </Popconfirm>
+              )}
+              {request.status === 'approved' && (
+                <>
+                  <Button
+                    icon={<Clock size={14} />}
+                    onClick={() => onExtend(request)}
+                    loading={busy}
+                  >
+                    Extend Demo (+Days)
+                  </Button>
 
-              <Popconfirm
-                title="Deactivate Demo License?"
-                description="The user will immediately lose demo access on this system."
-                onConfirm={() => onDeactivate(request)}
-                okText="Deactivate"
-                okButtonProps={{ danger: true }}
-                cancelText="Cancel"
-              >
-                <Button danger loading={busy}>
-                  Deactivate Demo
-                </Button>
-              </Popconfirm>
+                  <Popconfirm
+                    title="Regenerate Demo Key?"
+                    description="This issues a new demo key and invalidates previously generated unredeemed keys."
+                    onConfirm={() => onRegenerateKey(request)}
+                    okText="Regenerate"
+                    cancelText="Cancel"
+                  >
+                    <Button icon={<RefreshCw size={14} />} loading={busy}>
+                      Regenerate Key
+                    </Button>
+                  </Popconfirm>
+
+                  <Popconfirm
+                    title="Deactivate Demo License?"
+                    description="The user will immediately lose demo access on this system."
+                    onConfirm={() => onDeactivate(request)}
+                    okText="Deactivate"
+                    okButtonProps={{ danger: true }}
+                    cancelText="Cancel"
+                  >
+                    <Button danger loading={busy}>
+                      Deactivate Demo
+                    </Button>
+                  </Popconfirm>
+                </>
+              )}
             </>
           )}
 

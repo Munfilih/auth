@@ -1,6 +1,7 @@
 import React from 'react';
 import { Card, Button, Typography, Space } from 'antd';
-import { ShieldCheck, ArrowUpRight, Check } from 'lucide-react';
+import { ArrowUpRight, Check } from 'lucide-react';
+import { AptLogoMark } from '../components/AptLogoMark';
 
 const { Title, Text } = Typography;
 
@@ -30,20 +31,8 @@ export const SetupPage: React.FC<SetupPageProps> = ({ firebaseWebConfigured }) =
         }}
         bodyStyle={{ padding: '36px 40px' }}
       >
-        <div
-          style={{
-            width: 48,
-            height: 48,
-            borderRadius: 12,
-            background: 'linear-gradient(135deg, #7c3aed 0%, #a855f7 100%)',
-            color: '#ffffff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            marginBottom: 20,
-          }}
-        >
-          <ShieldCheck size={26} />
+        <div style={{ marginBottom: 20, display: 'flex' }}>
+          <AptLogoMark size={48} radius={12} />
         </div>
 
         <div style={{ fontSize: 11, fontWeight: 700, color: '#7c3aed', letterSpacing: '0.08em', textTransform: 'uppercase' }}>

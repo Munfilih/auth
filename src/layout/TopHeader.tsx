@@ -3,12 +3,12 @@ import { Button, Avatar, Dropdown, Typography, Tag } from 'antd';
 import type { MenuProps } from 'antd';
 import {
   Menu as MenuIcon,
-  ShieldCheck,
   LogOut,
   User,
   RefreshCw,
   Users,
 } from 'lucide-react';
+import { AptLogoMark } from '../components/AptLogoMark';
 
 const { Text } = Typography;
 
@@ -91,21 +91,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         )}
 
         <div className="top-header-breadcrumb" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 6,
-              background: '#f5f3ff',
-              color: '#7c3aed',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              border: '1px solid #ddd6fe',
-            }}
-          >
-            <ShieldCheck size={16} />
-          </div>
+          <AptLogoMark size={28} radius={7} />
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
             <span className="top-header-brand" style={{ color: '#64748b', fontWeight: 500 }}>aptPOS Admin</span>

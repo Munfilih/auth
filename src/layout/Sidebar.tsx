@@ -5,22 +5,25 @@ import {
   Building2,
   Users,
   KeyRound,
-  ShieldCheck,
   LogOut,
   Sparkles,
   Settings,
   CalendarClock,
   MonitorCog,
+  Monitor,
+  QrCode,
 } from 'lucide-react';
+import { AptLogoMark } from '../components/AptLogoMark';
 
 const { Text } = Typography;
 
-export type NavigationKey = 'dashboard' | 'registered' | 'demo' | 'demo-requests' | 'device-management' | 'amc-management' | 'version-control' | 'admin-users';
+export type NavigationKey = 'dashboard' | 'registered' | 'demo' | 'demo-requests' | 'additional-systems' | 'device-management' | 'amc-management' | 'zatca-einvoice' | 'version-control' | 'admin-users';
 
 interface SidebarProps {
   currentKey: NavigationKey;
   onSelect: (key: NavigationKey) => void;
   pendingDemoRequestsCount?: number;
+  pendingAdditionalSystemsCount?: number;
   onLogout: () => void;
 }
 
@@ -28,6 +31,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   currentKey,
   onSelect,
   pendingDemoRequestsCount = 0,
+  pendingAdditionalSystemsCount = 0,
   onLogout,
 }) => {
   const menuItems = [
@@ -75,6 +79,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           icon: <CalendarClock size={18} />,
           label: 'AMC Management',
         },
+        {
+          key: 'zatca-einvoice',
+          icon: <QrCode size={18} />,
+          label: 'ZATCA E-Invoice',
+        },
       ],
     },
     {
@@ -91,6 +100,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {pendingDemoRequestsCount > 0 && (
                 <Badge
                   count={pendingDemoRequestsCount}
+                  style={{
+                    backgroundColor: '#f59e0b',
+                    color: '#fff',
+                    boxShadow: 'none',
+                    fontSize: 11,
+                    fontWeight: 700,
+                  }}
+                />
+              )}
+            </div>
+          ),
+        },
+        {
+          key: 'additional-systems',
+          icon: <Monitor size={18} />,
+          label: (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+              <span>Additional Systems</span>
+              {pendingAdditionalSystemsCount > 0 && (
+                <Badge
+                  count={pendingAdditionalSystemsCount}
                   style={{
                     backgroundColor: '#f59e0b',
                     color: '#fff',
@@ -133,22 +163,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
         }}
       >
-        <div
-          style={{
-            width: 38,
-            height: 38,
-            borderRadius: 10,
-            background: 'linear-gradient(135deg, #7c3aed 0%, #a855f7 100%)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#ffffff',
-            boxShadow: '0 4px 12px rgba(124, 58, 237, 0.3)',
-            flexShrink: 0,
-          }}
-        >
-          <ShieldCheck size={20} />
-        </div>
+        <AptLogoMark size={38} radius={10} style={{ boxShadow: '0 4px 12px rgba(10, 75, 217, 0.35)' }} />
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontSize: 16, fontWeight: 800, letterSpacing: '-0.02em', color: '#ffffff' }}>
@@ -192,8 +207,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               key === 'registered' ||
               key === 'demo' ||
               key === 'demo-requests' ||
+              key === 'additional-systems' ||
               key === 'device-management' ||
               key === 'amc-management' ||
+              key === 'zatca-einvoice' ||
               key === 'version-control'
             ) {
               onSelect(key);

@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { applicationDefault, cert, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
@@ -12,10 +12,9 @@ import {
   type Firestore,
   type Transaction,
 } from 'firebase-admin/firestore';
-import { APP_MODULES, APP_VERSIONS } from './src/types';
+import { APP_VERSIONS } from './src/types';
 import type {
   AppVersion,
-  AppModuleId,
   DefaultCredentialAuditRecord,
   DeviceHistoryEntry,
   DeviceLicenseHistoryEntry,
@@ -23,15 +22,42 @@ import type {
   DemoScreenType,
   UserRole,
   UserType,
-  VersionControlSettings,
-  VersionModulePolicy,
+  ZatcaEinvoiceConfig,
+  ZatcaEnvironment,
+  ZatcaOtpStatus,
+  ZatcaPhase,
+  ZatcaStatus,
 } from './src/types';
+import { checkRegistrationRateLimit, clientIp } from './server/rateLimit';
+import {
+  PortalRequestError,
+  businessLicenseKeyHash,
+  createDemoKey,
+  createNumericLicenseKey,
+  createUniqueBusinessLicenseKey,
+  decryptRegistrationCredentials,
+  decryptRegistrationPayload,
+  demoKeyHash,
+  encryptRegistrationCredentials,
+  encryptRegistrationPayload,
+  getBusinessLicenseNumber,
+  isBusinessLicenseKeyValid,
+  isRegistrationKeyInput,
+  isRegistrationKeyValid,
+  isSystemCode,
+  registrationKeyHash,
+  systemCodeId,
+} from './server/crypto';
+import {
+  getVersionControlSettings,
+  parseVersionModulePolicy,
+  saveVersionModulePolicy,
+} from './server/versionControl';
 
 const app = express();
 const port = Number(process.env.PORT || process.env.ADMIN_API_PORT || 3002);
 const host = process.env.ADMIN_API_HOST || '127.0.0.1';
 const portalAdminEmail = (process.env.VITE_ADMIN_LOGIN_EMAIL || '').trim().toLowerCase();
-const versionControlApiKey = (process.env.VERSION_CONTROL_API_KEY || '').trim();
 const allowedPortalOrigins = new Set(
   (process.env.ADMIN_PORTAL_ORIGINS || '')
     .split(',')
@@ -85,30 +111,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Rate limiting for public registration endpoints (no auth required)
-const registrationRateLimits = new Map<string, { count: number; resetAt: number }>();
-const REGISTRATION_RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const REGISTRATION_RATE_LIMIT_MAX = 10;
-
-function checkRegistrationRateLimit(ip: string, endpoint: string): { allowed: boolean; retryAfter?: number } {
-  const key = `${ip}:${endpoint}`;
-  const now = Date.now();
-  const entry = registrationRateLimits.get(key);
-  if (!entry || now >= entry.resetAt) {
-    registrationRateLimits.set(key, { count: 1, resetAt: now + REGISTRATION_RATE_LIMIT_WINDOW_MS });
-    return { allowed: true };
-  }
-  if (entry.count >= REGISTRATION_RATE_LIMIT_MAX) {
-    return { allowed: false, retryAfter: Math.ceil((entry.resetAt - now) / 1000) };
-  }
-  entry.count += 1;
-  return { allowed: true };
-}
-
-function clientIp(req: Request): string {
-  return req.ip || req.socket?.remoteAddress || 'unknown';
-}
-
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, firebaseConfigured: Boolean(adminAuth && firestore && portalAdminEmail) });
 });
@@ -121,22 +123,164 @@ app.post('/api/registration/demo-requests', async (req, res, next) => {
   }
   try {
     const requestType = req.body?.requestType;
+    const requestKind = req.body?.requestKind;
     const systemCode = typeof req.body?.systemCode === 'string'
       ? req.body.systemCode.trim().toUpperCase()
       : '';
     const requestedBy = typeof req.body?.requestedBy === 'string'
       ? req.body.requestedBy.trim()
       : '';
-    if ((requestType !== 'demo' && requestType !== 'extension') || !isSystemCode(systemCode)) {
+    if (
+      (requestType !== 'demo' && requestType !== 'extension') ||
+      !isSystemCode(systemCode) ||
+      (requestKind !== undefined && requestKind !== 'additional-system')
+    ) {
       res.status(400).json({ error: 'Choose a valid demo request type and system code.' });
       return;
     }
+    const { db } = getServices();
+    if (requestKind === 'additional-system') {
+      if (requestType !== 'demo') {
+        throw new PortalRequestError(400, 'Additional system devices must request an initial device key.');
+      }
+
+      const primarySystemCode = typeof req.body?.primarySystemCode === 'string'
+        ? req.body.primarySystemCode.trim().toUpperCase()
+        : '';
+      const terminalName = typeof req.body?.terminalName === 'string'
+        ? req.body.terminalName.trim().slice(0, 80)
+        : '';
+      const deviceRequester = terminalName || requestedBy.slice(0, 80);
+      if (!isSystemCode(primarySystemCode) || primarySystemCode === systemCode) {
+        throw new PortalRequestError(400, 'Enter a valid, different Primary Server System Code.');
+      }
+      if (!deviceRequester) {
+        throw new PortalRequestError(400, 'Enter the device or counter name.');
+      }
+
+      const primaryRef = db.collection('registeredSystems').doc(systemCodeId(primarySystemCode));
+      const clientRef = db.collection('registeredSystems').doc(systemCodeId(systemCode));
+      const [primaryBlock, clientBlock, primarySnapshot, clientSnapshot] = await Promise.all([
+        db.collection('systemCodeBlocks').doc(systemCodeId(primarySystemCode)).get(),
+        db.collection('systemCodeBlocks').doc(systemCodeId(systemCode)).get(),
+        primaryRef.get(),
+        clientRef.get(),
+      ]);
+      if (primaryBlock.exists) {
+        throw new PortalRequestError(403, 'The Primary Server System Code is blocked.');
+      }
+      if (clientBlock.exists) {
+        throw new PortalRequestError(403, 'This Additional System Code is blocked. Contact your service provider.');
+      }
+      if (clientSnapshot.exists) {
+        throw new PortalRequestError(409, 'This System Code is already registered as a Primary System.');
+      }
+
+      const primaryData = primarySnapshot.data();
+      const businessId = typeof primaryData?.businessId === 'string' ? primaryData.businessId : '';
+      if (!primarySnapshot.exists || primaryData?.status !== 'active' || !businessId) {
+        throw new PortalRequestError(404, 'No active registered business was found for the Primary Server System Code.');
+      }
+      const businessSnapshot = await db.collection('registeredBusinesses').doc(businessId).get();
+      const business = businessSnapshot.data();
+      if (!businessSnapshot.exists || !business) {
+        throw new PortalRequestError(404, 'The registered business record was not found.');
+      }
+      if (business.onHold === true) {
+        throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
+      }
+
+      const additionalRef = db.collection('additionalSystems')
+        .doc(additionalSystemDocId(businessId, systemCode));
+      const additionalSnapshot = await additionalRef.get();
+      const additionalData = additionalSnapshot.data();
+      if (additionalSnapshot.exists && additionalData) {
+        if (additionalData.status === 'blocked') {
+          throw new PortalRequestError(403, 'This Additional System has been blocked. Contact your service provider.');
+        }
+        if (additionalData.status === 'active') {
+          res.json({
+            status: 'active',
+            alreadyActive: true,
+            businessName: String(business.businessName || ''),
+            message: 'This additional system is already active for this store.',
+          });
+          return;
+        }
+        if (additionalData.status === 'pending_activation') {
+          res.json({
+            status: 'pending_activation',
+            businessName: String(business.businessName || ''),
+            message: 'A device key has already been issued. Enter it below to connect.',
+          });
+          return;
+        }
+      }
+
+      const sameSystemRequests = await db.collection('demoRequests')
+        .where('systemCode', '==', systemCode)
+        .get();
+      const existing = sameSystemRequests.docs.find((document) => {
+        const data = document.data();
+        return data.deviceKind === 'additional-system' &&
+          (data.status === 'pending' || (data.status === 'approved' && data.keyUsed !== true));
+      });
+      if (existing) {
+        const data = existing.data();
+        res.status(200).json({
+          requestId: existing.id,
+          requestType: data.requestType,
+          deviceKind: data.deviceKind,
+          status: data.status === 'pending' ? 'pending' : 'pending_activation',
+          alreadyPending: data.status === 'pending',
+          message: data.status === 'pending'
+            ? 'A device request is already waiting for approval in Demo Key Requests.'
+            : 'A device key has already been issued. Enter it below to connect.',
+        });
+        return;
+      }
+      const conflictingRequest = sameSystemRequests.docs.find((document) => {
+        const data = document.data();
+        return data.deviceKind !== 'additional-system' &&
+          (data.status === 'pending' || (data.status === 'approved' && data.keyUsed !== true));
+      });
+      if (conflictingRequest) {
+        throw new PortalRequestError(409, 'This System Code already has a demo key request.');
+      }
+
+      const requestRef = db.collection('demoRequests').doc();
+      await requestRef.set({
+        requestType: 'demo',
+        deviceKind: 'additional-system',
+        systemCode,
+        primarySystemCode,
+        businessId,
+        businessName: String(business.businessName || ''),
+        terminalName: deviceRequester,
+        requestedBy: deviceRequester,
+        status: 'pending',
+        requestedAt: FieldValue.serverTimestamp(),
+        reviewedAt: null,
+        reviewedBy: null,
+        keyUsed: false,
+        redeemedAt: null,
+        expiresAt: null,
+      });
+      res.status(201).json({
+        requestId: requestRef.id,
+        requestType: 'demo',
+        deviceKind: 'additional-system',
+        status: 'pending',
+        message: 'Additional System device request sent to Demo Key Requests for approval.',
+      });
+      return;
+    }
+
     if (!requestedBy) {
       res.status(400).json({ error: 'Enter the demo username.' });
       return;
     }
 
-    const { db } = getServices();
     const licenseRef = db.collection('demoLicenses').doc(systemCodeId(systemCode));
     const licenseSnapshot = await licenseRef.get();
     const licenseData = licenseSnapshot.data();
@@ -468,15 +612,8 @@ app.post('/api/registration/demo-status-check', async (req, res, next) => {
         requestState = { previousRequest: true };
       }
     }
-    if (!isRegistered && !licenseSnapshot.exists) {
-      res.json({ active: false, expiresAt: null, ...requestState });
-      return;
-    }
-
     const eventType = req.body?.eventType === 'login' ? 'login' : 'check';
-    const systemInfo = eventType === 'login'
-      ? parseDemoSystemInfo(req.body?.systemInfo)
-      : undefined;
+    const systemInfo = parseDemoSystemInfo(req.body?.systemInfo);
     const defaultAdminCredentialsInUse =
       typeof req.body?.defaultAdminCredentialsInUse === 'boolean'
         ? req.body.defaultAdminCredentialsInUse
@@ -485,7 +622,7 @@ app.post('/api/registration/demo-status-check', async (req, res, next) => {
     const networkBytesReceived = Number.isSafeInteger(contentLength) && contentLength >= 0
       ? contentLength
       : Buffer.byteLength(JSON.stringify(req.body ?? {}));
-    let activityRef = licenseRef;
+    let activityRef: DocumentReference | null = null;
     let responsePayload: Record<string, unknown>;
     if (isRegistered && registeredData) {
       const appVersion = APP_VERSIONS.find((version) => version === registeredData.appVersion);
@@ -510,9 +647,34 @@ app.post('/api/registration/demo-status-check', async (req, res, next) => {
               ? businessData.amcEndDate
               : null,
             amcNotes: typeof businessData.amcNotes === 'string' ? businessData.amcNotes : '',
+            ...mapZatcaFields(businessData),
           }
         : undefined;
       const versionSettings = await getVersionControlSettings(db);
+      const additionalSystemsSnap = registeredBusinessId
+        ? await db.collection('additionalSystems').where('businessId', '==', registeredBusinessId).get()
+        : null;
+      const additionalSystems = additionalSystemsSnap
+        ? additionalSystemsSnap.docs.flatMap((doc) => {
+            const d = doc.data();
+            const clientSystemCode = typeof d.clientSystemCode === 'string'
+              ? d.clientSystemCode.trim().toUpperCase()
+              : '';
+            if (!isSystemCode(clientSystemCode)) return [];
+            const rawStatus = String(d.status || 'pending');
+            const syncedStatus =
+              rawStatus === 'active'
+                ? 'active' as const
+                : rawStatus === 'blocked'
+                  ? 'blocked' as const
+                  : 'pending' as const;
+            return [{
+              clientSystemCode,
+              terminalName: typeof d.terminalName === 'string' ? d.terminalName : '',
+              status: syncedStatus,
+            }];
+          })
+        : [];
       activityRef = registeredRef;
       responsePayload = {
         active: true,
@@ -524,8 +686,12 @@ app.post('/api/registration/demo-status-check', async (req, res, next) => {
           : {}),
         allowedModules: versionSettings.allowedModules[appVersion],
         ...(registrationDetails ? { registrationDetails } : {}),
+        additionalSystems,
       };
+    } else if (!licenseSnapshot.exists) {
+      responsePayload = { active: false, expiresAt: null, ...requestState };
     } else {
+      activityRef = licenseRef;
       const data = licenseData;
       const expiresAt = licenseExpiresAt;
       if (data?.revoked === true) {
@@ -761,7 +927,7 @@ function mapDeviceTimeline(data: DocumentData) {
 
 async function storeDemoStatusActivity(
   db: Firestore,
-  licenseRef: DocumentReference,
+  licenseRef: DocumentReference | null,
   systemCode: string,
   eventType: 'login' | 'check',
   networkBytesReceived: number,
@@ -779,6 +945,7 @@ async function storeDemoStatusActivity(
     networkBytesSent: FieldValue.increment(networkBytesSent),
     lastStatusCheckAt: loginTime,
     updatedAt: loginTime,
+    ...(systemInfo ? { systemInfo } : {}),
     ...(typeof defaultAdminCredentialsInUse === 'boolean'
       ? {
           defaultAdminCredentialsInUse,
@@ -789,13 +956,14 @@ async function storeDemoStatusActivity(
       ? {
           totalLogins: FieldValue.increment(1),
           lastLoggedInAt: loginTime,
-          ...(systemInfo ? { systemInfo } : {}),
         }
       : {}),
   }, { merge: true });
 
   if (eventType === 'login') {
-    batch.set(licenseRef, { lastLoggedInAt: loginTime }, { merge: true });
+    if (licenseRef) {
+      batch.set(licenseRef, { lastLoggedInAt: loginTime }, { merge: true });
+    }
     batch.set(telemetryRef.collection('logins').doc(), {
       systemCode,
       loggedInAt: loginTime,
@@ -816,140 +984,6 @@ function parseUserRole(value: unknown): UserRole | null {
 }
 
 const DEMO_DURATION_MS = 2 * 24 * 60 * 60 * 1000;
-const VERSION_CONTROL_SCHEMA_VERSION = 4;
-const MODULES_ADDED_IN_VERSION_2: AppModuleId[] = [
-  'sales-order',
-  'sales-quotation',
-  'purchase-order',
-  'purchase-quotation',
-  'goods-delivery',
-  'goods-receipt',
-  'organization-hr',
-  'salary-process',
-];
-const MODULES_ADDED_IN_VERSION_3: AppModuleId[] = ['sales'];
-const MODULES_ADDED_IN_VERSION_4: AppModuleId[] = ['settings'];
-
-function defaultVersionControlSettings(): VersionControlSettings {
-  const allModules = APP_MODULES.map((module) => module.id);
-  return {
-    allowedModules: {
-      Soft: [...allModules],
-      Silver: [...allModules],
-      Standard: [...allModules],
-    },
-    updatedAt: null,
-  };
-}
-
-function parseModuleList(value: unknown): AppModuleId[] {
-  if (!Array.isArray(value)) {
-    throw new Error('Each app version must have a list of allowed modules.');
-  }
-  const modules = value.map((module) => {
-    const knownModule = typeof module === 'string'
-      ? APP_MODULES.find((known) => known.id === module)
-      : undefined;
-    if (!knownModule) {
-      throw new Error('The module list contains an invalid module.');
-    }
-    return knownModule.id;
-  });
-  return [...new Set(modules)];
-}
-
-async function getVersionControlSettings(db: Firestore): Promise<VersionControlSettings> {
-  const snapshot = await db.collection('versionControl').doc('settings').get();
-  if (!snapshot.exists) return defaultVersionControlSettings();
-
-  const data = snapshot.data();
-  const source = data?.allowedModules;
-  if (typeof source !== 'object' || source === null || Array.isArray(source)) {
-    throw new Error('The stored version control settings are invalid.');
-  }
-  const modules = source as Record<string, unknown>;
-  const storedSchemaVersion =
-    typeof data?.moduleSchemaVersion === 'number' &&
-    Number.isInteger(data.moduleSchemaVersion)
-      ? data.moduleSchemaVersion
-      : 1;
-  const parseAllowedModules = (value: unknown) => {
-    const parsedModules = parseModuleList(value);
-    return [
-      ...new Set([
-        ...parsedModules,
-        ...(storedSchemaVersion < 2 ? MODULES_ADDED_IN_VERSION_2 : []),
-        ...(storedSchemaVersion < 3 ? MODULES_ADDED_IN_VERSION_3 : []),
-        ...(storedSchemaVersion < 4 ? MODULES_ADDED_IN_VERSION_4 : []),
-      ]),
-    ];
-  };
-  const allowedModules: VersionModulePolicy = {
-    Soft: parseAllowedModules(modules.Soft),
-    Silver: parseAllowedModules(modules.Silver),
-    Standard: parseAllowedModules(modules.Standard),
-  };
-  return {
-    allowedModules,
-    updatedAt: toIsoDate(data?.updatedAt),
-  };
-}
-
-class PortalRequestError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-    this.name = 'PortalRequestError';
-  }
-}
-
-function parseVersionModulePolicy(value: unknown): VersionModulePolicy {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new PortalRequestError(400, 'Choose allowed modules for each app version.');
-  }
-  const modules = value as Record<string, unknown>;
-  try {
-    return {
-      Soft: parseModuleList(modules.Soft),
-      Silver: parseModuleList(modules.Silver),
-      Standard: parseModuleList(modules.Standard),
-    };
-  } catch (error) {
-    throw new PortalRequestError(
-      400,
-      error instanceof Error ? error.message : 'The module policy is invalid.'
-    );
-  }
-}
-
-async function saveVersionModulePolicy(
-  db: Firestore,
-  allowedModules: VersionModulePolicy,
-  updatedBy: string
-): Promise<VersionControlSettings> {
-  await db.collection('versionControl').doc('settings').set(
-    {
-      allowedModules,
-      moduleSchemaVersion: VERSION_CONTROL_SCHEMA_VERSION,
-      updatedAt: FieldValue.serverTimestamp(),
-      updatedBy,
-    },
-    { merge: true }
-  );
-  const snapshot = await db.collection('versionControl').doc('settings').get();
-  const data = snapshot.data();
-  return {
-    allowedModules,
-    updatedAt: toIsoDate(data?.updatedAt),
-  };
-}
-
-function isSystemCode(value: unknown): value is string {
-  return typeof value === 'string' && (/^\d{10}$/.test(value.trim()) || /^APT(?:-[A-Z0-9]{4}){5}$/.test(value.trim()));
-}
-
-function systemCodeId(systemCode: string): string {
-  return createHash('sha256').update(`aptPOS-demo-system:${systemCode}`).digest('hex');
-}
 
 function businessSystemLimit(data: DocumentData, registeredSystemCount: number): number {
   const limit = data.systemLimit;
@@ -972,162 +1006,6 @@ async function transactionSystemCount(
     db.collection('registeredSystems').where('businessId', '==', businessId)
   );
   return systems.size;
-}
-
-function registrationEncryptionKey(): Buffer {
-  if (!versionControlApiKey) {
-    throw new PortalRequestError(503, 'VERSION_CONTROL_API_KEY is required for registered-system activation.');
-  }
-  return createHash('sha256')
-    .update('aptpos-registration-credentials:v1:')
-    .update(versionControlApiKey)
-    .digest();
-}
-
-function encryptRegistrationCredentials(username: string, password: string) {
-  return encryptRegistrationPayload(JSON.stringify({ username, password }));
-}
-
-function encryptRegistrationPayload(value: string) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', registrationEncryptionKey(), iv);
-  const encrypted = Buffer.concat([
-    cipher.update(value, 'utf8'),
-    cipher.final(),
-  ]);
-  return {
-    version: 1,
-    iv: iv.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-    data: encrypted.toString('base64'),
-  };
-}
-
-function decryptRegistrationPayload(value: unknown): string {
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    !('version' in value) ||
-    value.version !== 1 ||
-    !('iv' in value) ||
-    typeof value.iv !== 'string' ||
-    !('tag' in value) ||
-    typeof value.tag !== 'string' ||
-    !('data' in value) ||
-    typeof value.data !== 'string'
-  ) {
-    throw new Error('Stored registration details are invalid.');
-  }
-  const decipher = createDecipheriv(
-    'aes-256-gcm',
-    registrationEncryptionKey(),
-    Buffer.from(value.iv, 'base64')
-  );
-  decipher.setAuthTag(Buffer.from(value.tag, 'base64'));
-  return Buffer.concat([
-    decipher.update(Buffer.from(value.data, 'base64')),
-    decipher.final(),
-  ]).toString('utf8');
-}
-
-function getBusinessLicenseNumber(businessData: unknown): string | undefined {
-  if (
-    typeof businessData !== 'object' ||
-    businessData === null ||
-    !('licenseKeyCiphertext' in businessData)
-  ) {
-    return undefined;
-  }
-  const ciphertext = businessData.licenseKeyCiphertext;
-  return typeof ciphertext === 'object' && ciphertext !== null
-    ? decryptRegistrationPayload(ciphertext)
-    : undefined;
-}
-
-function decryptRegistrationCredentials(value: unknown): { username: string; password: string } {
-  const credentials: unknown = JSON.parse(decryptRegistrationPayload(value));
-  if (
-    typeof credentials !== 'object' ||
-    credentials === null ||
-    !('username' in credentials) ||
-    typeof credentials.username !== 'string' ||
-    !('password' in credentials) ||
-    typeof credentials.password !== 'string'
-  ) {
-    throw new Error('Stored registration credentials are invalid.');
-  }
-  return { username: credentials.username, password: credentials.password };
-}
-
-function demoKeyHash(key: string): string {
-  return createHash('sha256').update(key.trim()).digest('hex');
-}
-
-function registrationKeyHash(key: string): string {
-  return createHash('sha256').update(`aptPOS-registration-key:v1:${key.trim()}`).digest('hex');
-}
-
-function isRegistrationKeyValid(storedHash: unknown, key: string): boolean {
-  if (typeof storedHash !== 'string' || !/^[a-f0-9]{64}$/.test(storedHash)) return false;
-  const expected = Buffer.from(storedHash, 'hex');
-  const provided = Buffer.from(registrationKeyHash(key), 'hex');
-  return expected.length === provided.length && timingSafeEqual(expected, provided);
-}
-
-function businessLicenseKeyHash(key: string): string {
-  if (!versionControlApiKey) {
-    throw new PortalRequestError(503, 'VERSION_CONTROL_API_KEY is required for business registration.');
-  }
-  return createHmac('sha256', versionControlApiKey)
-    .update('aptPOS-business-license:v1:')
-    .update(key.trim())
-    .digest('hex');
-}
-
-function isBusinessLicenseKeyValid(storedHash: unknown, key: string): boolean {
-  if (typeof storedHash !== 'string' || !/^[a-f0-9]{64}$/.test(storedHash)) return false;
-  const expected = Buffer.from(storedHash, 'hex');
-  const provided = Buffer.from(businessLicenseKeyHash(key), 'hex');
-  return expected.length === provided.length && timingSafeEqual(expected, provided);
-}
-
-function isRegistrationKeyInput(key: string): boolean {
-  return /^\d{16}$/.test(key) || (key.length >= 24 && key.length <= 128);
-}
-
-function createNumericLicenseKey(): string {
-  let key = '';
-  while (key.length < 16) {
-    for (const byte of randomBytes(32)) {
-      if (key.length === 0) {
-        if (byte >= 252) continue;
-        key += String((byte % 9) + 1);
-      } else {
-        if (byte >= 250) continue;
-        key += String(byte % 10);
-      }
-      if (key.length === 16) return key;
-    }
-  }
-  return key;
-}
-
-async function createUniqueBusinessLicenseKey(db: Firestore): Promise<{ key: string; hash: string }> {
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const key = createNumericLicenseKey();
-    const hash = businessLicenseKeyHash(key);
-    const duplicate = await db.collection('registeredBusinesses')
-      .where('licenseKeyHash', '==', hash)
-      .limit(1)
-      .get();
-    if (duplicate.empty) return { key, hash };
-  }
-  throw new Error('Could not generate a unique business license key. Please retry.');
-}
-
-function createDemoKey(): string {
-  const value = (BigInt(`0x${randomBytes(8).toString('hex')}`) % 900000000000n + 100000000000n).toString();
-  return value;
 }
 
 function mapDemoRequest(
@@ -1166,7 +1044,12 @@ function mapDemoRequest(
   return {
     id,
     requestType: data.requestType === 'extension' ? 'extension' as const : 'demo' as const,
+    deviceKind: data.deviceKind === 'additional-system' ? 'additional-system' as const : undefined,
     systemCode: String(data.systemCode || ''),
+    primarySystemCode:
+      typeof data.primarySystemCode === 'string' ? data.primarySystemCode : undefined,
+    businessName: typeof data.businessName === 'string' ? data.businessName : undefined,
+    terminalName: typeof data.terminalName === 'string' ? data.terminalName : undefined,
     requestedBy: String(data.requestedBy || ''),
     status: data.status === 'approved' || data.status === 'rejected'
       ? data.status
@@ -1205,8 +1088,307 @@ function mapDemoRequest(
 }
 
 function parseDemoScreenType(value: unknown): DemoScreenType | undefined {
-  return value === 'pos' || value === 'rpos' ? value : undefined;
+  return value === 'pos' || value === 'rpos' || value === 'erp' || value === 'flyerp'
+    ? value
+    : undefined;
 }
+
+function mapZatcaFields(data: DocumentData | undefined): ZatcaEinvoiceConfig {
+  const phase: ZatcaPhase =
+    data?.zatcaPhase === 'phase1' || data?.zatcaPhase === 'phase2' ? data.zatcaPhase : 'none';
+  const status: ZatcaStatus =
+    data?.zatcaStatus === 'pending' ||
+    data?.zatcaStatus === 'active' ||
+    data?.zatcaStatus === 'suspended'
+      ? data.zatcaStatus
+      : 'not_configured';
+  const environment: ZatcaEnvironment =
+    data?.zatcaEnvironment === 'simulation' || data?.zatcaEnvironment === 'production'
+      ? data.zatcaEnvironment
+      : 'sandbox';
+  const otpStatus: ZatcaOtpStatus =
+    data?.zatcaOtpStatus === 'pending' || data?.zatcaOtpStatus === 'onboarded'
+      ? data.zatcaOtpStatus
+      : 'not_requested';
+  return {
+    zatcaPhase: phase,
+    zatcaStatus: status,
+    zatcaEnvironment: environment,
+    zatcaVatNumber: typeof data?.zatcaVatNumber === 'string' ? data.zatcaVatNumber : '',
+    zatcaCrNumber: typeof data?.zatcaCrNumber === 'string' ? data.zatcaCrNumber : '',
+    zatcaOtpStatus: otpStatus,
+    zatcaOnboardedAt: typeof data?.zatcaOnboardedAt === 'string' ? data.zatcaOnboardedAt : null,
+    zatcaNotes: typeof data?.zatcaNotes === 'string' ? data.zatcaNotes : '',
+  };
+}
+
+function additionalSystemDocId(businessId: string, clientSystemCode: string): string {
+  return `${businessId}__${systemCodeId(clientSystemCode)}`;
+}
+
+function mapAdditionalSystemRecord(data: DocumentData | undefined) {
+  if (!data) return null;
+  const clientSystemCode = typeof data.clientSystemCode === 'string'
+    ? data.clientSystemCode.trim().toUpperCase()
+    : '';
+  if (!isSystemCode(clientSystemCode)) return null;
+  const rawStatus = String(data.status || 'pending');
+  const status =
+    rawStatus === 'active'
+      ? ('active' as const)
+      : rawStatus === 'blocked'
+        ? ('blocked' as const)
+        : rawStatus === 'pending_activation'
+          ? ('pending_activation' as const)
+          : ('pending' as const);
+  let activationKey: string | undefined;
+  if (typeof data.activationKeyCiphertext === 'object' && data.activationKeyCiphertext !== null) {
+    try {
+      activationKey = decryptRegistrationPayload(data.activationKeyCiphertext);
+    } catch {
+      activationKey = undefined;
+    }
+  }
+  return {
+    clientSystemCode,
+    primarySystemCode: typeof data.primarySystemCode === 'string' ? data.primarySystemCode : '',
+    terminalName: typeof data.terminalName === 'string' ? data.terminalName : '',
+    status,
+    ...(activationKey ? { activationKey } : {}),
+    requestedAt: toIsoDate(data.requestedAt),
+    approvedAt: toIsoDate(data.approvedAt),
+    activatedAt: toIsoDate(data.activatedAt),
+  };
+}
+
+app.post('/api/additional-systems/request', async (req, res, next) => {
+  const rateLimit = checkRegistrationRateLimit(clientIp(req), '/api/additional-systems/request');
+  if (!rateLimit.allowed) {
+    res.status(429).json({ error: `Too many requests. Try again in ${rateLimit.retryAfter} second(s).` });
+    return;
+  }
+  try {
+    const primarySystemCode = typeof req.body?.primarySystemCode === 'string'
+      ? req.body.primarySystemCode.trim().toUpperCase()
+      : '';
+    const clientSystemCode = typeof req.body?.clientSystemCode === 'string'
+      ? req.body.clientSystemCode.trim().toUpperCase()
+      : '';
+    const terminalName = typeof req.body?.terminalName === 'string'
+      ? req.body.terminalName.trim().slice(0, 80)
+      : '';
+
+    if (!isSystemCode(primarySystemCode) || !isSystemCode(clientSystemCode)) {
+      throw new PortalRequestError(400, 'Enter valid Primary and Additional System Codes.');
+    }
+    if (primarySystemCode === clientSystemCode) {
+      throw new PortalRequestError(400, 'Additional System Code cannot be the same as the Primary Server System Code.');
+    }
+
+    const { db } = getServices();
+    const [primaryBlock, clientBlock, primarySystemSnap] = await Promise.all([
+      db.collection('systemCodeBlocks').doc(systemCodeId(primarySystemCode)).get(),
+      db.collection('systemCodeBlocks').doc(systemCodeId(clientSystemCode)).get(),
+      db.collection('registeredSystems').doc(systemCodeId(primarySystemCode)).get(),
+    ]);
+    if (primaryBlock.exists) {
+      throw new PortalRequestError(403, 'The Primary Server System Code is blocked.');
+    }
+    if (clientBlock.exists) {
+      throw new PortalRequestError(403, 'This Additional System Code is blocked. Contact your service provider.');
+    }
+
+    const primaryData = primarySystemSnap.data();
+    const businessId = typeof primaryData?.businessId === 'string' ? primaryData.businessId : '';
+    if (!primarySystemSnap.exists || primaryData?.status !== 'active' || !businessId) {
+      throw new PortalRequestError(404, 'No active registered business was found for the Primary Server System Code.');
+    }
+
+    const businessSnap = await db.collection('registeredBusinesses').doc(businessId).get();
+    const businessData = businessSnap.data();
+    if (!businessSnap.exists || !businessData) {
+      throw new PortalRequestError(404, 'The registered business record was not found.');
+    }
+    if (businessData.onHold === true) {
+      throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
+    }
+
+    const docRef = db.collection('additionalSystems').doc(additionalSystemDocId(businessId, clientSystemCode));
+    const existingSnap = await docRef.get();
+    const existing = existingSnap.data();
+    if (existingSnap.exists && existing) {
+      if (existing.status === 'blocked') {
+        throw new PortalRequestError(403, 'This additional system has been blocked. Contact your service provider.');
+      }
+      if (existing.status === 'active') {
+        res.json({
+          status: 'active',
+          alreadyActive: true,
+          businessName: String(businessData.businessName || ''),
+          message: 'This additional system is already active for this store.',
+        });
+        return;
+      }
+      if (existing.status === 'pending_activation') {
+        if (terminalName && terminalName !== existing.terminalName) {
+          await docRef.update({ terminalName, updatedAt: FieldValue.serverTimestamp() });
+        }
+        res.json({
+          status: 'pending_activation',
+          businessName: String(businessData.businessName || ''),
+          message: 'Approved by aptadmin. Enter the 16-digit Additional System Key to activate.',
+        });
+        return;
+      }
+      await docRef.update({
+        ...(terminalName ? { terminalName } : {}),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      res.json({
+        status: 'pending',
+        alreadyPending: true,
+        businessName: String(businessData.businessName || ''),
+        message: 'A request for this Additional System Code is already pending aptadmin approval.',
+      });
+      return;
+    }
+
+    await docRef.set({
+      businessId,
+      primarySystemCode,
+      clientSystemCode,
+      terminalName: terminalName || `Counter ${clientSystemCode.slice(-4)}`,
+      status: 'pending',
+      requestedAt: FieldValue.serverTimestamp(),
+      approvedAt: null,
+      approvedBy: null,
+      activatedAt: null,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    res.status(201).json({
+      status: 'pending',
+      businessName: String(businessData.businessName || ''),
+      message: 'Additional System request sent to aptPOS Admin Portal for approval.',
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/additional-systems/activate', async (req, res, next) => {
+  const rateLimit = checkRegistrationRateLimit(clientIp(req), '/api/additional-systems/activate');
+  if (!rateLimit.allowed) {
+    res.status(429).json({ error: `Too many requests. Try again in ${rateLimit.retryAfter} second(s).` });
+    return;
+  }
+  try {
+    const primarySystemCode = typeof req.body?.primarySystemCode === 'string'
+      ? req.body.primarySystemCode.trim().toUpperCase()
+      : '';
+    const clientSystemCode = typeof req.body?.clientSystemCode === 'string'
+      ? req.body.clientSystemCode.trim().toUpperCase()
+      : '';
+    const activationKey = typeof req.body?.activationKey === 'string'
+      ? req.body.activationKey.trim()
+      : '';
+    const terminalName = typeof req.body?.terminalName === 'string'
+      ? req.body.terminalName.trim().slice(0, 80)
+      : '';
+
+    if (!isSystemCode(primarySystemCode) || !isSystemCode(clientSystemCode) || !isRegistrationKeyInput(activationKey)) {
+      throw new PortalRequestError(400, 'Enter a valid System Code and 16-digit Additional System Key.');
+    }
+
+    const { db } = getServices();
+    const [primaryBlock, clientBlock, primarySystemSnap] = await Promise.all([
+      db.collection('systemCodeBlocks').doc(systemCodeId(primarySystemCode)).get(),
+      db.collection('systemCodeBlocks').doc(systemCodeId(clientSystemCode)).get(),
+      db.collection('registeredSystems').doc(systemCodeId(primarySystemCode)).get(),
+    ]);
+    if (primaryBlock.exists) {
+      throw new PortalRequestError(403, 'The Primary Server System Code is blocked.');
+    }
+    if (clientBlock.exists) {
+      throw new PortalRequestError(403, 'This Additional System Code is blocked.');
+    }
+
+    const primaryData = primarySystemSnap.data();
+    const businessId = typeof primaryData?.businessId === 'string' ? primaryData.businessId : '';
+    if (!primarySystemSnap.exists || primaryData?.status !== 'active' || !businessId) {
+      throw new PortalRequestError(404, 'No active registered business was found for the Primary Server.');
+    }
+
+    const businessSnap = await db.collection('registeredBusinesses').doc(businessId).get();
+    const businessData = businessSnap.data();
+    if (!businessSnap.exists || !businessData) {
+      throw new PortalRequestError(404, 'The registered business record was not found.');
+    }
+    if (businessData.onHold === true) {
+      throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
+    }
+
+    const docRef = db.collection('additionalSystems').doc(additionalSystemDocId(businessId, clientSystemCode));
+    let resolvedName = terminalName || `Counter ${clientSystemCode.slice(-4)}`;
+    let activationKeyHash = '';
+    await db.runTransaction(async (transaction) => {
+      const snap = await transaction.get(docRef);
+      const data = snap.data();
+      if (!snap.exists || !data) {
+        throw new PortalRequestError(404, 'This Additional System Code has not been approved for this business yet.');
+      }
+      if (data.status === 'blocked') {
+        throw new PortalRequestError(403, 'This Additional System has been blocked by your service provider.');
+      }
+      if (!isRegistrationKeyValid(data.activationKeyHash, activationKey)) {
+        throw new PortalRequestError(401, 'The Additional System Key is invalid for this System Code.');
+      }
+
+      const demoRequestId = typeof data.demoRequestId === 'string' ? data.demoRequestId : '';
+      const demoRequestRef = demoRequestId
+        ? db.collection('demoRequests').doc(demoRequestId)
+        : null;
+      if (demoRequestRef) {
+        const demoRequestSnapshot = await transaction.get(demoRequestRef);
+        const demoRequest = demoRequestSnapshot.data();
+        if (
+          !demoRequestSnapshot.exists ||
+          demoRequest?.deviceKind !== 'additional-system' ||
+          demoRequest?.status !== 'approved' ||
+          String(demoRequest.systemCode || '').trim().toUpperCase() !== clientSystemCode
+        ) {
+          throw new PortalRequestError(409, 'The related device request is no longer available.');
+        }
+      }
+
+      resolvedName = terminalName || String(data.terminalName || `Counter ${clientSystemCode.slice(-4)}`);
+      activationKeyHash = String(data.activationKeyHash || '');
+      transaction.update(docRef, {
+        status: 'active',
+        terminalName: resolvedName,
+        activatedAt: data.activatedAt || FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      if (demoRequestRef) {
+        transaction.update(demoRequestRef, {
+          keyUsed: true,
+          redeemedAt: FieldValue.serverTimestamp(),
+          additionalSystemActivatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    });
+
+    res.json({
+      activated: true,
+      clientSystemCode,
+      primarySystemCode,
+      terminalName: resolvedName,
+      businessName: String(businessData.businessName || ''),
+      activationKeyHash,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 
 app.get('/api/admin/session', (_req, res) => {
   res.json({ username: res.locals.adminUsername || 'aptadmin' });
@@ -1252,33 +1434,78 @@ app.post('/api/registration/key/prepare', async (req, res, next) => {
     }
 
     const { db } = getServices();
-    const snapshot = await db.collection('registeredSystems').doc(systemCodeId(systemCode)).get();
+    const systemId = systemCodeId(systemCode);
+    const [blockSnapshot, snapshot] = await Promise.all([
+      db.collection('systemCodeBlocks').doc(systemId).get(),
+      db.collection('registeredSystems').doc(systemId).get(),
+    ]);
+    if (blockSnapshot.exists) {
+      throw new PortalRequestError(403, 'System Code Blocked. Contact Service Provider.');
+    }
     const data = snapshot.data();
-    if (!snapshot.exists || data?.systemCode !== systemCode) {
+    let businessId = '';
+    let businessData: DocumentData | undefined;
+    let claimingNewSlot = false;
+
+    if (snapshot.exists && data?.systemCode === systemCode) {
+      businessId = typeof data.businessId === 'string' ? data.businessId : '';
+      const businessSnapshot = businessId
+        ? await db.collection('registeredBusinesses').doc(businessId).get()
+        : null;
+      businessData = businessSnapshot?.data();
+      if (businessId && !businessSnapshot?.exists) {
+        throw new PortalRequestError(404, 'The registered business record was not found.');
+      }
+      if (businessData?.onHold === true) {
+        throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
+      }
+      const keyValid = businessData
+        ? isBusinessLicenseKeyValid(businessData.licenseKeyHash, registrationKey)
+        : isRegistrationKeyValid(data.registrationKeyHash, registrationKey);
+      if (!keyValid) {
+        throw new PortalRequestError(401, 'The registration key is invalid for this system.');
+      }
+    } else if (!snapshot.exists && /^\d{16}$/.test(registrationKey)) {
+      const targetHash = businessLicenseKeyHash(registrationKey);
+      const matchingBusinesses = await db
+        .collection('registeredBusinesses')
+        .where('licenseKeyHash', '==', targetHash)
+        .limit(1)
+        .get();
+      if (matchingBusinesses.empty) {
+        throw new PortalRequestError(404, 'No registration was found for this system code.');
+      }
+      const matchedBusinessDoc = matchingBusinesses.docs[0];
+      businessId = matchedBusinessDoc.id;
+      businessData = matchedBusinessDoc.data();
+      if (businessData?.onHold === true) {
+        throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
+      }
+      if (!isBusinessLicenseKeyValid(businessData?.licenseKeyHash, registrationKey)) {
+        throw new PortalRequestError(401, 'The registration key is invalid for this system.');
+      }
+      const existingSystemsSnap = await db
+        .collection('registeredSystems')
+        .where('businessId', '==', businessId)
+        .get();
+      const currentCount = existingSystemsSnap.size;
+      const systemLimit = businessSystemLimit(businessData, currentCount);
+      if (currentCount >= systemLimit) {
+        throw new PortalRequestError(
+          409,
+          'This license has no available device slots. Remove the previous system code or add a device slot in the Admin Portal.'
+        );
+      }
+      claimingNewSlot = true;
+    } else {
       throw new PortalRequestError(404, 'No registration was found for this system code.');
     }
-    const businessId = typeof data.businessId === 'string' ? data.businessId : '';
-    const businessSnapshot = businessId
-      ? await db.collection('registeredBusinesses').doc(businessId).get()
-      : null;
-    const businessData = businessSnapshot?.data();
-    if (businessId && !businessSnapshot?.exists) {
-      throw new PortalRequestError(404, 'The registered business record was not found.');
-    }
-    if (businessData?.onHold === true) {
-      throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
-    }
-    const keyValid = businessData
-      ? isBusinessLicenseKeyValid(businessData.licenseKeyHash, registrationKey)
-      : isRegistrationKeyValid(data.registrationKeyHash, registrationKey);
-    if (!keyValid) {
-      throw new PortalRequestError(401, 'The registration key is invalid for this system.');
-    }
-    const appVersion = APP_VERSIONS.find((version) => version === (businessData?.appVersion || data.appVersion));
+
+    const appVersion = APP_VERSIONS.find((version) => version === (businessData?.appVersion || data?.appVersion));
     if (!appVersion) throw new Error('The registered system has an invalid app version.');
     const username = typeof businessData?.username === 'string'
       ? businessData.username
-      : typeof data.username === 'string' ? data.username : '';
+      : typeof data?.username === 'string' ? data.username : '';
     const licenseNumber = getBusinessLicenseNumber(businessData);
     const registrationDetails = businessData
       ? {
@@ -1296,10 +1523,11 @@ app.post('/api/registration/key/prepare', async (req, res, next) => {
             ? businessData.amcEndDate
             : null,
           amcNotes: typeof businessData.amcNotes === 'string' ? businessData.amcNotes : '',
+          ...mapZatcaFields(businessData),
         }
       : undefined;
 
-    const encryptedCredentials = businessData?.credentialsCiphertext || data.credentialsCiphertext;
+    const encryptedCredentials = businessData?.credentialsCiphertext || data?.credentialsCiphertext;
     const hasEncryptedCredentials =
       typeof encryptedCredentials === 'object' &&
       encryptedCredentials !== null &&
@@ -1312,7 +1540,7 @@ app.post('/api/registration/key/prepare', async (req, res, next) => {
       : undefined;
 
     res.set('Cache-Control', 'no-store');
-    if (data.status === 'active') {
+    if (!claimingNewSlot && data?.status === 'active') {
       res.json({
         active: true,
         appVersion,
@@ -1322,7 +1550,7 @@ app.post('/api/registration/key/prepare', async (req, res, next) => {
       });
       return;
     }
-    if (data.status !== 'pending_activation') {
+    if (!claimingNewSlot && data?.status !== 'pending_activation') {
       throw new PortalRequestError(409, 'This registration is no longer available.');
     }
 
@@ -1367,11 +1595,160 @@ app.post('/api/registration/key/activate', async (req, res, next) => {
     }
 
     const { db } = getServices();
-    const registrationRef = db.collection('registeredSystems').doc(systemCodeId(systemCode));
+    const systemId = systemCodeId(systemCode);
+    const blockRef = db.collection('systemCodeBlocks').doc(systemId);
+    const registrationRef = db.collection('registeredSystems').doc(systemId);
+    const demoLicenseRef = db.collection('demoLicenses').doc(systemId);
     const result = await db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(registrationRef);
+      const [blockSnapshot, snapshot] = await Promise.all([
+        transaction.get(blockRef),
+        transaction.get(registrationRef),
+      ]);
+      if (blockSnapshot.exists) {
+        throw new PortalRequestError(403, 'System Code Blocked. Contact Service Provider.');
+      }
+
       const data = snapshot.data();
-      if (!snapshot.exists || data?.systemCode !== systemCode) {
+      if (!snapshot.exists) {
+        if (!/^\d{16}$/.test(registrationKey)) {
+          throw new PortalRequestError(404, 'No registration was found for this system code.');
+        }
+        const targetHash = businessLicenseKeyHash(registrationKey);
+        const [matchingBusinesses, demoLicenseSnapshot, relatedDemoRequests] = await Promise.all([
+          transaction.get(
+            db.collection('registeredBusinesses').where('licenseKeyHash', '==', targetHash).limit(1)
+          ),
+          transaction.get(demoLicenseRef),
+          transaction.get(db.collection('demoRequests').where('systemCode', '==', systemCode)),
+        ]);
+        if (matchingBusinesses.empty) {
+          throw new PortalRequestError(404, 'No registration was found for this system code.');
+        }
+        const matchedBusinessDoc = matchingBusinesses.docs[0];
+        const businessId = matchedBusinessDoc.id;
+        const businessRef = matchedBusinessDoc.ref;
+        const businessData = matchedBusinessDoc.data();
+        if (businessData?.onHold === true) {
+          throw new PortalRequestError(423, 'This business license is on hold. Contact your service provider.');
+        }
+        if (!isBusinessLicenseKeyValid(businessData?.licenseKeyHash, registrationKey)) {
+          throw new PortalRequestError(401, 'The registration key is invalid for this system.');
+        }
+        const existingSystemsSnap = await transaction.get(
+          db.collection('registeredSystems').where('businessId', '==', businessId)
+        );
+        const currentCount = existingSystemsSnap.size;
+        const systemLimit = businessSystemLimit(businessData, currentCount);
+        if (currentCount >= systemLimit) {
+          throw new PortalRequestError(
+            409,
+            'This license has no available device slots. Remove the previous system code or add a device slot in the Admin Portal.'
+          );
+        }
+        const appVersion = APP_VERSIONS.find((version) => version === businessData.appVersion);
+        if (!appVersion) throw new Error('The registered system has an invalid app version.');
+
+        const activationTime = Timestamp.now();
+        const demoLicense = demoLicenseSnapshot.data();
+        const firstActivatedAt = demoLicense?.firstActivatedAt instanceof Timestamp
+          ? demoLicense.firstActivatedAt
+          : demoLicense?.activatedAt instanceof Timestamp
+            ? demoLicense.activatedAt
+            : activationTime;
+        const deviceHistory = historyRecords(demoLicense?.deviceHistory);
+        if (!deviceHistory.some((entry) => entry.event === 'first_activation')) {
+          deviceHistory.push({
+            event: 'first_activation',
+            at: firstActivatedAt,
+            source: demoLicenseSnapshot.exists ? 'demo' : 'commercial',
+          });
+        }
+        deviceHistory.push({
+          event: demoLicenseSnapshot.exists ? 'registered_to_commercial_license' : 'registered',
+          at: activationTime,
+          source: 'commercial',
+          businessName: String(businessData.businessName || ''),
+        });
+        deviceHistory.push({
+          event: 'commercial_activated',
+          at: activationTime,
+          source: 'commercial',
+          businessName: String(businessData.businessName || ''),
+        });
+        const licenseHistory = historyRecords(demoLicense?.licenseHistory);
+        const previousDemoLicense = [...licenseHistory].reverse().find(
+          (entry) => entry.licenseType === 'demo' && entry.endedAt == null
+        );
+        if (previousDemoLicense) previousDemoLicense.endedAt = activationTime;
+        licenseHistory.push({
+          licenseType: 'commercial',
+          label: String(businessData.businessName || 'Commercial License'),
+          businessId,
+          appVersion,
+          assignedAt: activationTime,
+          activatedAt: activationTime,
+          expiresAt: null,
+          endedAt: null,
+        });
+
+        transaction.create(registrationRef, {
+          businessId,
+          systemCode,
+          appVersion,
+          username: String(businessData.username || ''),
+          screenType: 'pos',
+          status: 'active',
+          registeredAt: activationTime,
+          activatedAt: FieldValue.serverTimestamp(),
+          firstActivatedAt,
+          deviceHistory,
+          licenseHistory,
+        });
+        transaction.update(businessRef, {
+          registeredSystemCount: currentCount + 1,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        if (demoLicenseSnapshot.exists) {
+          transaction.set(demoLicenseRef, {
+            revoked: true,
+            revokedAt: activationTime,
+            convertedToRegistered: true,
+            convertedBusinessId: businessId,
+            firstActivatedAt,
+            deviceHistory,
+            licenseHistory,
+          }, { merge: true });
+        }
+        relatedDemoRequests.docs.forEach((demoDoc) => {
+          const demoData = demoDoc.data();
+          if (demoData.deviceKind === 'additional-system') return;
+          if (demoData.status === 'approved' || demoData.status === 'pending') {
+            transaction.update(demoDoc.ref, {
+              convertedToRegistered: true,
+              convertedAt: activationTime,
+              convertedBusinessId: businessId,
+              firstActivatedAt,
+            });
+          }
+        });
+
+        const licenseNumber = getBusinessLicenseNumber(businessData);
+        return {
+          registered: true as const,
+          appVersion,
+          registrationDetails: {
+            businessName: String(businessData.businessName || ''),
+            address: String(businessData.address || ''),
+            mobileNumber: String(businessData.mobileNumber || ''),
+            ...(licenseNumber !== undefined ? { licenseNumber } : {}),
+            systemCode,
+            username: String(businessData.username || ''),
+            appVersion,
+          },
+        };
+      }
+
+      if (data?.systemCode !== systemCode) {
         throw new PortalRequestError(404, 'No registration was found for this system code.');
       }
       const businessId = typeof data.businessId === 'string' ? data.businessId : '';
@@ -1712,6 +2089,7 @@ app.get('/api/admin/registered-businesses', async (_req, res, next) => {
         amcStartDate: typeof data.amcStartDate === 'string' ? data.amcStartDate : null,
         amcEndDate: typeof data.amcEndDate === 'string' ? data.amcEndDate : null,
         amcNotes: typeof data.amcNotes === 'string' ? data.amcNotes : '',
+        ...mapZatcaFields(data),
       };
     });
     res.json([...businesses, ...legacyBusinesses].sort(
@@ -1763,9 +2141,10 @@ app.get('/api/admin/registered-businesses/:id', async (req, res, next) => {
     if (!businessSnapshot.exists || !data) {
       throw new PortalRequestError(404, 'Registered business not found.');
     }
-    const systemsSnapshot = await db.collection('registeredSystems')
-      .where('businessId', '==', req.params.id)
-      .get();
+    const [systemsSnapshot, additionalSystemsSnapshot] = await Promise.all([
+      db.collection('registeredSystems').where('businessId', '==', req.params.id).get(),
+      db.collection('additionalSystems').where('businessId', '==', req.params.id).get(),
+    ]);
     const systemCodes = systemsSnapshot.docs
       .map((document) => {
         const system = document.data();
@@ -1783,6 +2162,10 @@ app.get('/api/admin/registered-businesses/:id', async (req, res, next) => {
       })
       .filter((system): system is NonNullable<typeof system> => system !== null)
       .sort((left, right) => left.systemCode.localeCompare(right.systemCode));
+    const additionalSystems = additionalSystemsSnapshot.docs
+      .map((document) => mapAdditionalSystemRecord(document.data()))
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      .sort((left, right) => (right.requestedAt || '').localeCompare(left.requestedAt || ''));
     const appVersion = APP_VERSIONS.find((version) => version === data.appVersion) || 'Standard';
     const credentials = decryptRegistrationCredentials(data.credentialsCiphertext);
     res.json({
@@ -1800,9 +2183,11 @@ app.get('/api/admin/registered-businesses/:id', async (req, res, next) => {
       registeredAt: toIsoDate(data.createdAt),
       activatedAt: systemCodes.map((system) => system.activatedAt).filter((value): value is string => Boolean(value)).sort().slice(-1)[0] || null,
       systemCodes,
+      additionalSystems,
       amcStartDate: typeof data.amcStartDate === 'string' ? data.amcStartDate : null,
       amcEndDate: typeof data.amcEndDate === 'string' ? data.amcEndDate : null,
       amcNotes: typeof data.amcNotes === 'string' ? data.amcNotes : '',
+      ...mapZatcaFields(data),
     });
   } catch (error) {
     next(error);
@@ -2035,6 +2420,7 @@ app.patch('/api/admin/registered-businesses/:id', async (req, res, next) => {
       amcStartDate: typeof data.amcStartDate === 'string' ? data.amcStartDate : null,
       amcEndDate: typeof data.amcEndDate === 'string' ? data.amcEndDate : null,
       amcNotes: typeof data.amcNotes === 'string' ? data.amcNotes : '',
+      ...mapZatcaFields(data),
     });
   } catch (error) {
     next(error);
@@ -2167,6 +2553,263 @@ app.patch('/api/admin/registered-businesses/:id/amc', async (req, res, next) => 
       updatedAt: FieldValue.serverTimestamp(),
     });
     res.json({ amcStartDate, amcEndDate, amcNotes });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch('/api/admin/registered-businesses/:id/zatca', async (req, res, next) => {
+  try {
+    const zatcaPhase = req.body?.zatcaPhase;
+    if (zatcaPhase !== 'none' && zatcaPhase !== 'phase1' && zatcaPhase !== 'phase2') {
+      throw new PortalRequestError(400, 'Choose a valid ZATCA phase.');
+    }
+    const zatcaStatus = req.body?.zatcaStatus;
+    if (
+      zatcaStatus !== 'not_configured' &&
+      zatcaStatus !== 'pending' &&
+      zatcaStatus !== 'active' &&
+      zatcaStatus !== 'suspended'
+    ) {
+      throw new PortalRequestError(400, 'Choose a valid ZATCA status.');
+    }
+    const zatcaEnvironment = req.body?.zatcaEnvironment;
+    if (
+      zatcaEnvironment !== 'sandbox' &&
+      zatcaEnvironment !== 'simulation' &&
+      zatcaEnvironment !== 'production'
+    ) {
+      throw new PortalRequestError(400, 'Choose a valid ZATCA environment.');
+    }
+    const zatcaOtpStatus = req.body?.zatcaOtpStatus;
+    if (
+      zatcaOtpStatus !== 'not_requested' &&
+      zatcaOtpStatus !== 'pending' &&
+      zatcaOtpStatus !== 'onboarded'
+    ) {
+      throw new PortalRequestError(400, 'Choose a valid Fatoora CSID / OTP status.');
+    }
+    const zatcaVatNumber = typeof req.body?.zatcaVatNumber === 'string'
+      ? req.body.zatcaVatNumber.trim()
+      : '';
+    if (zatcaVatNumber && !/^\d{15}$/.test(zatcaVatNumber)) {
+      throw new PortalRequestError(400, 'Saudi VAT number must be exactly 15 digits.');
+    }
+    const zatcaCrNumber = typeof req.body?.zatcaCrNumber === 'string'
+      ? req.body.zatcaCrNumber.trim()
+      : '';
+    if (zatcaCrNumber.length > 40) {
+      throw new PortalRequestError(400, 'CR number must be 40 characters or fewer.');
+    }
+    const zatcaOnboardedAt = parseOptionalIsoDate(req.body?.zatcaOnboardedAt, 'ZATCA onboarding');
+    const zatcaNotes = typeof req.body?.zatcaNotes === 'string' ? req.body.zatcaNotes.trim() : '';
+    if (zatcaNotes.length > 1000) {
+      throw new PortalRequestError(400, 'ZATCA notes must be 1,000 characters or fewer.');
+    }
+
+    const { db } = getServices();
+    const businessRef = db.collection('registeredBusinesses').doc(req.params.id);
+    const businessSnapshot = await businessRef.get();
+    if (!businessSnapshot.exists) {
+      throw new PortalRequestError(404, 'Registered business not found.');
+    }
+
+    const payload: ZatcaEinvoiceConfig = {
+      zatcaPhase,
+      zatcaStatus,
+      zatcaEnvironment,
+      zatcaVatNumber,
+      zatcaCrNumber,
+      zatcaOtpStatus,
+      zatcaOnboardedAt,
+      zatcaNotes,
+    };
+
+    await businessRef.update({
+      ...payload,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    res.json(payload);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/admin/additional-systems', async (_req, res, next) => {
+  try {
+    const { db } = getServices();
+    const [additionalSnap, businessesSnap] = await Promise.all([
+      db.collection('additionalSystems').get(),
+      db.collection('registeredBusinesses').get(),
+    ]);
+    const businessNames = new Map<string, string>();
+    for (const doc of businessesSnap.docs) {
+      businessNames.set(doc.id, String(doc.data().businessName || 'Registered Business'));
+    }
+
+    const items = additionalSnap.docs
+      .map((doc) => {
+        const data = doc.data();
+        const mapped = mapAdditionalSystemRecord(data);
+        if (!mapped) return null;
+        const businessId = typeof data.businessId === 'string' ? data.businessId : '';
+        return {
+          ...mapped,
+          businessId,
+          businessName: businessNames.get(businessId) || 'Registered Business',
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      .sort((left, right) => {
+        const rank = (s: string) =>
+          s === 'pending' ? 0 : s === 'pending_activation' ? 1 : s === 'active' ? 2 : 3;
+        return (
+          rank(left.status) - rank(right.status) ||
+          (right.requestedAt || '').localeCompare(left.requestedAt || '')
+        );
+      });
+
+    res.json(items);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/admin/registered-businesses/:id/additional-systems', async (req, res, next) => {
+  try {
+    const clientSystemCode = typeof req.body?.clientSystemCode === 'string'
+      ? req.body.clientSystemCode.trim().toUpperCase()
+      : '';
+    const terminalName = typeof req.body?.terminalName === 'string'
+      ? req.body.terminalName.trim().slice(0, 80)
+      : '';
+    const requestedPrimary = typeof req.body?.primarySystemCode === 'string'
+      ? req.body.primarySystemCode.trim().toUpperCase()
+      : '';
+    if (!isSystemCode(clientSystemCode)) {
+      throw new PortalRequestError(400, 'Enter a valid 12-digit, 10-digit, or APT Additional System Code.');
+    }
+
+    const { db } = getServices();
+    const businessRef = db.collection('registeredBusinesses').doc(req.params.id);
+    const [businessSnap, systemsSnap] = await Promise.all([
+      businessRef.get(),
+      db.collection('registeredSystems').where('businessId', '==', req.params.id).get(),
+    ]);
+    const businessData = businessSnap.data();
+    if (!businessSnap.exists || !businessData) {
+      throw new PortalRequestError(404, 'Registered business not found.');
+    }
+    if (businessData.onHold === true) {
+      throw new PortalRequestError(409, 'Resume this business license before adding additional systems.');
+    }
+
+    const primaryCodes = systemsSnap.docs
+      .map((doc) => String(doc.data().systemCode || '').trim().toUpperCase())
+      .filter((code) => isSystemCode(code));
+    if (primaryCodes.includes(clientSystemCode)) {
+      throw new PortalRequestError(409, 'This System Code is already registered as a Primary System for this business.');
+    }
+
+    const primarySystemCode =
+      (requestedPrimary && primaryCodes.includes(requestedPrimary) ? requestedPrimary : primaryCodes[0]) || '';
+    const activationKey = createNumericLicenseKey();
+    const docRef = db.collection('additionalSystems').doc(additionalSystemDocId(req.params.id, clientSystemCode));
+    const existingSnap = await docRef.get();
+    const existing = existingSnap.data();
+    const now = Timestamp.now();
+
+    await docRef.set({
+      businessId: req.params.id,
+      primarySystemCode: primarySystemCode || String(existing?.primarySystemCode || ''),
+      clientSystemCode,
+      terminalName: terminalName || String(existing?.terminalName || `Counter ${clientSystemCode.slice(-4)}`),
+      status: 'pending_activation',
+      activationKeyHash: registrationKeyHash(activationKey),
+      activationKeyCiphertext: encryptRegistrationPayload(activationKey),
+      requestedAt: existing?.requestedAt || now,
+      approvedAt: now,
+      approvedBy: String(res.locals.adminUid || ''),
+      activatedAt: existing?.activatedAt || null,
+      updatedAt: now,
+    });
+
+    const saved = await docRef.get();
+    res.status(201).json({
+      additionalSystem: mapAdditionalSystemRecord(saved.data()),
+      activationKey,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch('/api/admin/registered-businesses/:id/additional-systems/:clientCode', async (req, res, next) => {
+  try {
+    const clientSystemCode = String(req.params.clientCode || '').trim().toUpperCase();
+    const action = req.body?.action;
+    const terminalName = typeof req.body?.terminalName === 'string'
+      ? req.body.terminalName.trim().slice(0, 80)
+      : undefined;
+    if (!isSystemCode(clientSystemCode)) {
+      throw new PortalRequestError(400, 'Enter a valid Additional System Code.');
+    }
+    if (action !== 'approve' && action !== 'block' && action !== 'unblock' && action !== 'regenerate-key') {
+      throw new PortalRequestError(400, 'Choose a valid action (approve, block, unblock, or regenerate-key).');
+    }
+
+    const { db } = getServices();
+    const docRef = db.collection('additionalSystems').doc(additionalSystemDocId(req.params.id, clientSystemCode));
+    const snap = await docRef.get();
+    const data = snap.data();
+    if (!snap.exists || !data) {
+      throw new PortalRequestError(404, 'Additional system was not found for this business.');
+    }
+
+    let activationKey: string | undefined;
+    const updates: Record<string, unknown> = {
+      updatedAt: FieldValue.serverTimestamp(),
+      ...(terminalName ? { terminalName } : {}),
+    };
+
+    if (action === 'approve' || action === 'regenerate-key') {
+      activationKey = createNumericLicenseKey();
+      updates.activationKeyHash = registrationKeyHash(activationKey);
+      updates.activationKeyCiphertext = encryptRegistrationPayload(activationKey);
+      updates.status = 'pending_activation';
+      updates.approvedAt = FieldValue.serverTimestamp();
+      updates.approvedBy = String(res.locals.adminUid || '');
+    } else if (action === 'block') {
+      updates.status = 'blocked';
+    } else if (action === 'unblock') {
+      updates.status = data.activatedAt ? 'active' : 'pending_activation';
+    }
+
+    await docRef.update(updates);
+    const updatedSnap = await docRef.get();
+    res.json({
+      additionalSystem: mapAdditionalSystemRecord(updatedSnap.data()),
+      ...(activationKey ? { activationKey } : {}),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/admin/registered-businesses/:id/additional-systems/:clientCode', async (req, res, next) => {
+  try {
+    const clientSystemCode = String(req.params.clientCode || '').trim().toUpperCase();
+    if (!isSystemCode(clientSystemCode)) {
+      throw new PortalRequestError(400, 'Enter a valid Additional System Code.');
+    }
+    const { db } = getServices();
+    const docRef = db.collection('additionalSystems').doc(additionalSystemDocId(req.params.id, clientSystemCode));
+    const snap = await docRef.get();
+    if (!snap.exists) {
+      throw new PortalRequestError(404, 'Additional system was not found for this business.');
+    }
+    await docRef.delete();
+    res.json({ ok: true });
   } catch (error) {
     next(error);
   }
@@ -3303,6 +3946,62 @@ app.get('/api/admin/devices/blocks', async (_req, res, next) => {
   }
 });
 
+app.get('/api/admin/devices/discovered', async (_req, res, next) => {
+  try {
+    const { db } = getServices();
+    const [telemetrySnapshot, licensesSnapshot] = await Promise.all([
+      db.collection('demoSystemTelemetry').get(),
+      db.collection('demoLicenses').get(),
+    ]);
+
+    const byCode = new Map<
+      string,
+      {
+        telemetry?: DocumentData;
+        license?: DocumentData;
+      }
+    >();
+
+    telemetrySnapshot.docs.forEach((document) => {
+      const data = document.data();
+      const systemCode = typeof data.systemCode === 'string' ? data.systemCode.trim().toUpperCase() : '';
+      if (!isSystemCode(systemCode)) return;
+      const existing = byCode.get(systemCode) || {};
+      existing.telemetry = data;
+      byCode.set(systemCode, existing);
+    });
+
+    licensesSnapshot.docs.forEach((document) => {
+      const data = document.data();
+      const systemCode = typeof data.systemCode === 'string' ? data.systemCode.trim().toUpperCase() : '';
+      if (!isSystemCode(systemCode)) return;
+      const existing = byCode.get(systemCode) || {};
+      existing.license = data;
+      byCode.set(systemCode, existing);
+    });
+
+    const devices = [...byCode.entries()].map(([systemCode, { telemetry, license }]) => ({
+      systemCode,
+      lastLoggedInAt: toIsoDate(telemetry?.lastLoggedInAt) || toIsoDate(license?.lastLoggedInAt),
+      lastStatusCheckAt: toIsoDate(telemetry?.lastStatusCheckAt),
+      totalLogins: numberOrZero(telemetry?.totalLogins),
+      totalStatusChecks: numberOrZero(telemetry?.totalStatusChecks),
+      systemInfo: parseDemoSystemInfo(telemetry?.systemInfo),
+      appVersion: APP_VERSIONS.find((version) => version === license?.appVersion),
+      expiresAt: toIsoDate(license?.expiresAt),
+      revoked: license?.revoked === true,
+      firstActivatedAt: toIsoDate(license?.firstActivatedAt) || toIsoDate(license?.activatedAt),
+      activatedAt: toIsoDate(license?.activatedAt),
+      deviceHistory: mapDeviceHistory(license?.deviceHistory),
+      licenseHistory: mapLicenseHistory(license?.licenseHistory),
+    }));
+
+    res.json({ devices });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post('/api/admin/devices/:systemCode/block', async (req, res, next) => {
   try {
     const systemCode = typeof req.params.systemCode === 'string'
@@ -3314,13 +4013,6 @@ app.post('/api/admin/devices/:systemCode/block', async (req, res, next) => {
 
     const { db } = getServices();
     const systemId = systemCodeId(systemCode);
-    const [registeredSnapshot, licenseSnapshot] = await Promise.all([
-      db.collection('registeredSystems').doc(systemId).get(),
-      db.collection('demoLicenses').doc(systemId).get(),
-    ]);
-    if (!registeredSnapshot.exists && !licenseSnapshot.exists) {
-      throw new PortalRequestError(404, 'No registered or activated demo device was found for this system code.');
-    }
 
     await db.collection('systemCodeBlocks').doc(systemId).set({
       systemCode,
@@ -3365,6 +4057,11 @@ app.delete('/api/admin/demo-requests/:id/system-data', async (req, res, next) =>
     if (!isSystemCode(systemCode)) {
       throw new PortalRequestError(400, 'The demo request does not have a valid system code.');
     }
+    const additionalSystemRef = selectedData?.deviceKind === 'additional-system' &&
+        typeof selectedData.businessId === 'string'
+      ? db.collection('additionalSystems')
+        .doc(additionalSystemDocId(selectedData.businessId, systemCode))
+      : null;
 
     const requestsSnapshot = await db.collection('demoRequests')
       .where('systemCode', '==', systemCode)
@@ -3434,6 +4131,9 @@ app.delete('/api/admin/demo-requests/:id/system-data', async (req, res, next) =>
     if ((await primaryLicense.get()).exists) {
       licenseRefs.set(primaryLicense.path, primaryLicense);
     }
+    const additionalSystemSnapshot = additionalSystemRef
+      ? await additionalSystemRef.get()
+      : null;
 
     const deleteGroups = [
       [...licenseRefs.values()],
@@ -3441,6 +4141,7 @@ app.delete('/api/admin/demo-requests/:id/system-data', async (req, res, next) =>
       [...claimRefs.values()],
       loginEventsSnapshot.docs.map((document) => document.ref),
       ...(telemetrySnapshot.exists ? [[telemetryRef]] : []),
+      ...(additionalSystemRef ? [[additionalSystemRef]] : []),
       [...requestRefs.values()],
     ];
     for (const refs of deleteGroups) {
@@ -3460,6 +4161,7 @@ app.delete('/api/admin/demo-requests/:id/system-data', async (req, res, next) =>
       deletedRegisteredSystems: registeredSnapshot.exists ? 1 : 0,
       deletedLoginEvents: loginEventsSnapshot.size,
       deletedTelemetryRecords: telemetrySnapshot.exists ? 1 : 0,
+      deletedAdditionalSystems: additionalSystemSnapshot?.exists ? 1 : 0,
       authAccountsDeleted: 0,
     });
   } catch (error) {
@@ -3484,6 +4186,8 @@ app.patch('/api/admin/demo-requests/:id', async (req, res, next) => {
     const demoKey = status === 'approved' ? createDemoKey() : undefined;
     const keyHash = demoKey ? demoKeyHash(demoKey) : undefined;
     const encryptedDemoKey = demoKey ? encryptRegistrationPayload(demoKey) : undefined;
+    const additionalSystemKey = status === 'approved' ? createNumericLicenseKey() : undefined;
+    let issuedKey: string | undefined;
     await db.runTransaction(async (transaction) => {
       const requestSnapshot = await transaction.get(requestRef);
       if (!requestSnapshot.exists) {
@@ -3495,7 +4199,86 @@ app.patch('/api/admin/demo-requests/:id', async (req, res, next) => {
       }
       let approvalSelection: { appVersion: AppVersion } | undefined;
 
-      if (status === 'approved' && requestData?.requestType === 'extension') {
+      if (status === 'approved' && requestData?.deviceKind === 'additional-system') {
+        const systemCode = String(requestData.systemCode || '').trim().toUpperCase();
+        const primarySystemCode = String(requestData.primarySystemCode || '').trim().toUpperCase();
+        const businessId = typeof requestData.businessId === 'string' ? requestData.businessId : '';
+        if (
+          !additionalSystemKey ||
+          !isSystemCode(systemCode) ||
+          !isSystemCode(primarySystemCode) ||
+          systemCode === primarySystemCode ||
+          !businessId
+        ) {
+          throw new PortalRequestError(409, 'The additional system request is incomplete or invalid.');
+        }
+
+        const primaryRef = db.collection('registeredSystems').doc(systemCodeId(primarySystemCode));
+        const clientRef = db.collection('registeredSystems').doc(systemCodeId(systemCode));
+        const businessRef = db.collection('registeredBusinesses').doc(businessId);
+        const additionalRef = db.collection('additionalSystems')
+          .doc(additionalSystemDocId(businessId, systemCode));
+        const [
+          primaryBlock,
+          clientBlock,
+          primarySnapshot,
+          clientSnapshot,
+          businessSnapshot,
+          additionalSnapshot,
+        ] = await Promise.all([
+          transaction.get(db.collection('systemCodeBlocks').doc(systemCodeId(primarySystemCode))),
+          transaction.get(db.collection('systemCodeBlocks').doc(systemCodeId(systemCode))),
+          transaction.get(primaryRef),
+          transaction.get(clientRef),
+          transaction.get(businessRef),
+          transaction.get(additionalRef),
+        ]);
+        if (primaryBlock.exists) {
+          throw new PortalRequestError(403, 'The Primary Server System Code is blocked.');
+        }
+        if (clientBlock.exists) {
+          throw new PortalRequestError(403, 'This Additional System Code is blocked.');
+        }
+        if (clientSnapshot.exists) {
+          throw new PortalRequestError(409, 'This System Code is already registered as a Primary System.');
+        }
+
+        const primaryData = primarySnapshot.data();
+        const business = businessSnapshot.data();
+        if (
+          !primarySnapshot.exists ||
+          primaryData?.status !== 'active' ||
+          primaryData.businessId !== businessId ||
+          !businessSnapshot.exists ||
+          !business
+        ) {
+          throw new PortalRequestError(409, 'The Primary Server no longer belongs to an active registered business.');
+        }
+        if (business.onHold === true) {
+          throw new PortalRequestError(423, 'This business license is on hold. Resume it before approving devices.');
+        }
+        if (additionalSnapshot.exists && additionalSnapshot.data()?.status !== 'pending') {
+          throw new PortalRequestError(409, 'This device is already registered as an additional system.');
+        }
+
+        const terminalName = String(requestData.terminalName || requestData.requestedBy || `Counter ${systemCode.slice(-4)}`);
+        transaction.set(additionalRef, {
+          businessId,
+          primarySystemCode,
+          clientSystemCode: systemCode,
+          terminalName,
+          status: 'pending_activation',
+          activationKeyHash: registrationKeyHash(additionalSystemKey),
+          activationKeyCiphertext: encryptRegistrationPayload(additionalSystemKey),
+          requestedAt: requestData.requestedAt || FieldValue.serverTimestamp(),
+          approvedAt: FieldValue.serverTimestamp(),
+          approvedBy: adminUid,
+          activatedAt: null,
+          demoRequestId: requestRef.id,
+          updatedAt: FieldValue.serverTimestamp(),
+        }, { merge: true });
+        issuedKey = additionalSystemKey;
+      } else if (status === 'approved' && requestData?.requestType === 'extension') {
         const licenseRef = db.collection('demoLicenses').doc(
           systemCodeId(String(requestData.systemCode || ''))
         );
@@ -3518,13 +4301,20 @@ app.patch('/api/admin/demo-requests/:id', async (req, res, next) => {
         approvalSelection = {
           appVersion: selectedAppVersion,
         };
+        issuedKey = demoKey;
       }
 
       transaction.update(requestRef, {
         status,
         reviewedAt: FieldValue.serverTimestamp(),
         reviewedBy: adminUid,
-        ...(status === 'approved'
+        ...(status === 'approved' && requestData?.deviceKind === 'additional-system'
+          ? {
+              keyUsed: false,
+              redeemedAt: null,
+              expiresAt: null,
+            }
+          : status === 'approved'
           ? {
               demoKeyHash: keyHash,
               encryptedDemoKey,
@@ -3533,7 +4323,7 @@ app.patch('/api/admin/demo-requests/:id', async (req, res, next) => {
             }
           : {}),
       });
-      if (status === 'approved' && keyHash) {
+      if (status === 'approved' && keyHash && requestData?.deviceKind !== 'additional-system') {
         transaction.set(db.collection('demoKeyClaims').doc(keyHash), {
           requestId: requestRef.id,
           systemCode: requestData?.systemCode,
@@ -3547,7 +4337,7 @@ app.patch('/api/admin/demo-requests/:id', async (req, res, next) => {
     if (!updated) throw new Error('The reviewed demo request could not be loaded.');
     res.json({
       request: mapDemoRequest(requestRef.id, updated),
-      ...(demoKey ? { demoKey } : {}),
+      ...(issuedKey ? { demoKey: issuedKey } : {}),
     });
   } catch (error) {
     next(error);
@@ -3575,6 +4365,9 @@ app.patch('/api/admin/demo-requests/:id/configuration', async (req, res, next) =
       }
 
       const requestData = requestSnapshot.data();
+      if (requestData?.deviceKind === 'additional-system') {
+        throw new PortalRequestError(409, 'Additional system requests do not support demo configuration.');
+      }
       if (requestData?.status !== 'approved') {
         throw new PortalRequestError(409, 'Only approved demo details can be edited.');
       }
@@ -3664,6 +4457,53 @@ app.post('/api/admin/demo-requests/:id/key', async (req, res, next) => {
   try {
     const { db } = getServices();
     const requestRef = db.collection('demoRequests').doc(req.params.id);
+    const requestSnapshot = await requestRef.get();
+    if (!requestSnapshot.exists) {
+      throw new PortalRequestError(404, 'Demo request not found.');
+    }
+    const requestData = requestSnapshot.data() || {};
+    if (requestData.deviceKind === 'additional-system') {
+      if (requestData.status !== 'approved') {
+        throw new PortalRequestError(409, 'A replacement key is only available for an approved device request.');
+      }
+      if (requestData.keyUsed === true) {
+        throw new PortalRequestError(409, 'This additional system is already activated.');
+      }
+      const systemCode = String(requestData.systemCode || '').trim().toUpperCase();
+      const businessId = typeof requestData.businessId === 'string' ? requestData.businessId : '';
+      if (!isSystemCode(systemCode) || !businessId) {
+        throw new PortalRequestError(409, 'This device request has invalid registration details.');
+      }
+      const additionalRef = db.collection('additionalSystems')
+        .doc(additionalSystemDocId(businessId, systemCode));
+      const activationKey = createNumericLicenseKey();
+      await db.runTransaction(async (transaction) => {
+        const [currentRequest, additionalSnapshot] = await Promise.all([
+          transaction.get(requestRef),
+          transaction.get(additionalRef),
+        ]);
+        if (
+          !currentRequest.exists ||
+          currentRequest.data()?.status !== 'approved' ||
+          currentRequest.data()?.keyUsed === true
+        ) {
+          throw new PortalRequestError(409, 'This device request is no longer waiting for activation.');
+        }
+        if (!additionalSnapshot.exists || additionalSnapshot.data()?.status !== 'pending_activation') {
+          throw new PortalRequestError(409, 'This additional system is not waiting for activation.');
+        }
+        transaction.update(additionalRef, {
+          activationKeyHash: registrationKeyHash(activationKey),
+          activationKeyCiphertext: encryptRegistrationPayload(activationKey),
+          approvedAt: FieldValue.serverTimestamp(),
+          approvedBy: String(res.locals.adminUid || ''),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+      res.json({ demoKey: activationKey });
+      return;
+    }
+
     const demoKey = createDemoKey();
     const keyHash = demoKeyHash(demoKey);
     const encryptedDemoKey = encryptRegistrationPayload(demoKey);
@@ -3742,6 +4582,36 @@ app.get('/api/admin/demo-requests/:id/key', async (req, res, next) => {
     }
 
     const requestData = requestSnapshot.data() || {};
+    if (requestData.deviceKind === 'additional-system') {
+      if (requestData.status !== 'approved') {
+        res.json({ demoKey: null });
+        return;
+      }
+      const systemCode = String(requestData.systemCode || '').trim().toUpperCase();
+      const businessId = typeof requestData.businessId === 'string' ? requestData.businessId : '';
+      if (!isSystemCode(systemCode) || !businessId) {
+        throw new PortalRequestError(409, 'This device request has invalid registration details.');
+      }
+      const additionalSnapshot = await db.collection('additionalSystems')
+        .doc(additionalSystemDocId(businessId, systemCode))
+        .get();
+      const additionalData = additionalSnapshot.data();
+      if (
+        !additionalSnapshot.exists ||
+        typeof additionalData?.activationKeyHash !== 'string' ||
+        !additionalData.activationKeyCiphertext
+      ) {
+        res.json({ demoKey: null });
+        return;
+      }
+      const activationKey = decryptRegistrationPayload(additionalData.activationKeyCiphertext);
+      if (registrationKeyHash(activationKey) !== additionalData.activationKeyHash) {
+        throw new Error('The stored additional system key does not match the current request.');
+      }
+      res.json({ demoKey: activationKey });
+      return;
+    }
+
     if (
       requestData.status !== 'approved' ||
       typeof requestData.demoKeyHash !== 'string' ||
@@ -3770,6 +4640,9 @@ app.post('/api/admin/demo-requests/:id/deactivate', async (req, res, next) => {
       throw new PortalRequestError(404, 'Demo request not found.');
     }
     const data = snap.data();
+    if (data?.deviceKind === 'additional-system') {
+      throw new PortalRequestError(409, 'Additional systems must be blocked or removed through Device Management.');
+    }
     const systemCode = String(data?.systemCode || '');
     if (!systemCode) {
       throw new PortalRequestError(400, 'Request does not have a valid system code.');
@@ -3843,6 +4716,9 @@ app.post('/api/admin/demo-requests/:id/reactivate', async (req, res, next) => {
       }
 
       const requestData = requestSnapshot.data();
+      if (requestData?.deviceKind === 'additional-system') {
+        throw new PortalRequestError(409, 'Additional systems cannot be reactivated as demo licenses.');
+      }
       if (
         requestData?.status !== 'rejected' ||
         !(requestData.deactivatedAt instanceof Timestamp)
@@ -3931,6 +4807,9 @@ app.patch('/api/admin/demo-requests/:id/expiry', async (req, res, next) => {
         throw new PortalRequestError(404, 'Demo request not found.');
       }
       const requestData = requestSnapshot.data();
+      if (requestData?.deviceKind === 'additional-system') {
+        throw new PortalRequestError(409, 'Additional systems do not have a demo expiration date.');
+      }
       systemCode = typeof requestData?.systemCode === 'string'
         ? requestData.systemCode.trim().toUpperCase()
         : '';
@@ -3972,6 +4851,9 @@ app.post('/api/admin/demo-requests/:id/extend', async (req, res, next) => {
       throw new PortalRequestError(404, 'Demo request not found.');
     }
     const data = snap.data();
+    if (data?.deviceKind === 'additional-system') {
+      throw new PortalRequestError(409, 'Additional systems cannot be extended as demo licenses.');
+    }
     const systemCode = String(data?.systemCode || '');
     if (!systemCode) {
       throw new PortalRequestError(400, 'Request does not have a valid system code.');

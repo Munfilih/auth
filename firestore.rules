@@ -23,5 +23,12 @@ service cloud.firestore {
     match /activationRequests/{requestId} {
       allow read, write: if isPortalAdmin();
     }
+
+    // All other collections (registeredBusinesses, registeredSystems, demoRequests,
+    // demoLicenses, demoKeyClaims, demoSystemTelemetry, systemCodeBlocks, versionControl)
+    // are accessed exclusively through the Firebase Admin SDK API.
+    match /{document=**} {
+      allow read, write: if false;
+    }
   }
 }

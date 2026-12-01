@@ -12,6 +12,7 @@ interface AppShellProps {
   onLogout: () => void;
   onOpenAdminUsers: () => void;
   pendingDemoRequestsCount?: number;
+  pendingAdditionalSystemsCount?: number;
   onRefresh?: () => void;
   isRefreshing?: boolean;
   breadcrumbs?: Array<{ label: string; active?: boolean }>;
@@ -25,6 +26,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   onLogout,
   onOpenAdminUsers,
   pendingDemoRequestsCount,
+  pendingAdditionalSystemsCount,
   onRefresh,
   isRefreshing,
   breadcrumbs,
@@ -61,6 +63,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           currentKey={currentTab}
           onSelect={handleSelectTab}
           pendingDemoRequestsCount={pendingDemoRequestsCount}
+          pendingAdditionalSystemsCount={pendingAdditionalSystemsCount}
           onLogout={onLogout}
         />
       </Sider>
@@ -79,6 +82,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           currentKey={currentTab}
           onSelect={handleSelectTab}
           pendingDemoRequestsCount={pendingDemoRequestsCount}
+          pendingAdditionalSystemsCount={pendingAdditionalSystemsCount}
           onLogout={onLogout}
         />
       </Drawer>

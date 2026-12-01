@@ -1,6 +1,6 @@
 export type AppVersion = 'Soft' | 'Silver' | 'Standard';
 export const APP_VERSIONS: AppVersion[] = ['Soft', 'Silver', 'Standard'];
-export type DemoScreenType = 'pos' | 'rpos';
+export type DemoScreenType = 'pos' | 'rpos' | 'erp' | 'flyerp';
 
 export const APP_MODULES = [
   { id: 'register', label: 'Counter' },
@@ -87,6 +87,22 @@ export interface RegisteredBusinessSystemCode {
   licenseHistory: DeviceLicenseHistoryEntry[];
 }
 
+export type ZatcaPhase = 'none' | 'phase1' | 'phase2';
+export type ZatcaStatus = 'not_configured' | 'pending' | 'active' | 'suspended';
+export type ZatcaEnvironment = 'sandbox' | 'simulation' | 'production';
+export type ZatcaOtpStatus = 'not_requested' | 'pending' | 'onboarded';
+
+export interface ZatcaEinvoiceConfig {
+  zatcaPhase: ZatcaPhase;
+  zatcaStatus: ZatcaStatus;
+  zatcaEnvironment: ZatcaEnvironment;
+  zatcaVatNumber: string;
+  zatcaCrNumber: string;
+  zatcaOtpStatus: ZatcaOtpStatus;
+  zatcaOnboardedAt: string | null;
+  zatcaNotes: string;
+}
+
 export interface RegisteredBusiness {
   id: string;
   businessName: string;
@@ -104,12 +120,37 @@ export interface RegisteredBusiness {
   amcStartDate?: string | null;
   amcEndDate?: string | null;
   amcNotes?: string;
+  zatcaPhase?: ZatcaPhase;
+  zatcaStatus?: ZatcaStatus;
+  zatcaEnvironment?: ZatcaEnvironment;
+  zatcaVatNumber?: string;
+  zatcaCrNumber?: string;
+  zatcaOtpStatus?: ZatcaOtpStatus;
+  zatcaOnboardedAt?: string | null;
+  zatcaNotes?: string;
   legacy?: boolean;
+}
+
+export interface AdditionalSystemRecord {
+  clientSystemCode: string;
+  primarySystemCode: string;
+  terminalName: string;
+  status: 'pending' | 'pending_activation' | 'active' | 'blocked';
+  activationKey?: string;
+  requestedAt: string | null;
+  approvedAt: string | null;
+  activatedAt: string | null;
+}
+
+export interface AdminAdditionalSystemItem extends AdditionalSystemRecord {
+  businessId: string;
+  businessName: string;
 }
 
 export interface RegisteredBusinessDetails extends RegisteredBusiness {
   licenseKey?: string;
   password?: string;
+  additionalSystems?: AdditionalSystemRecord[];
 }
 
 export interface RegisterBusinessInput {
@@ -164,6 +205,8 @@ export interface UpdateRegisteredBusinessAmcInput {
   amcEndDate: string | null;
   amcNotes: string;
 }
+
+export type UpdateRegisteredBusinessZatcaInput = ZatcaEinvoiceConfig;
 
 export type UserType = 'current' | 'demo';
 export type UserRole = 'cashier' | 'custom';
@@ -225,10 +268,30 @@ export interface DemoSystemActivity {
   recentLogins: DemoLoginEvent[];
 }
 
+export interface DiscoveredDeviceRecord {
+  systemCode: string;
+  lastLoggedInAt: string | null;
+  lastStatusCheckAt: string | null;
+  totalLogins: number;
+  totalStatusChecks: number;
+  systemInfo?: DemoSystemInfo;
+  appVersion?: AppVersion;
+  expiresAt: string | null;
+  revoked: boolean;
+  firstActivatedAt: string | null;
+  activatedAt: string | null;
+  deviceHistory: DeviceHistoryEntry[];
+  licenseHistory: DeviceLicenseHistoryEntry[];
+}
+
 export interface DemoRequest {
   id: string;
   requestType: DemoRequestType;
+  deviceKind?: 'additional-system';
   systemCode: string;
+  primarySystemCode?: string;
+  businessName?: string;
+  terminalName?: string;
   requestedBy: string;
   status: DemoRequestStatus;
   deactivatedAt: string | null;

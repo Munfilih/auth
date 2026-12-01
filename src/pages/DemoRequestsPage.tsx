@@ -42,6 +42,10 @@ function matchesDemoRequestSearch(request: DemoRequest, query: string): boolean 
     request.systemCode,
     request.requestedBy,
     request.requestType,
+    request.deviceKind,
+    request.primarySystemCode,
+    request.businessName,
+    request.terminalName,
     hardware?.deviceModel,
     hardware?.deviceManufacturer,
     hardware?.osCaption,
@@ -126,9 +130,11 @@ export const DemoRequestsPage: React.FC<DemoRequestsPageProps> = ({
       dataIndex: 'requestType',
       key: 'requestType',
       width: 140,
-      render: (type: string) => (
-        <Tag color={type === 'extension' ? 'orange' : 'blue'}>
-          {type === 'extension' ? 'Extension' : 'Initial Activation'}
+      render: (type: string, record: DemoRequest) => (
+        <Tag color={record.deviceKind === 'additional-system' ? 'purple' : type === 'extension' ? 'orange' : 'blue'}>
+          {record.deviceKind === 'additional-system'
+            ? 'Additional System'
+            : type === 'extension' ? 'Extension' : 'Initial Activation'}
         </Tag>
       ),
     },

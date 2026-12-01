@@ -1,21 +1,22 @@
 import type { User } from 'firebase/auth';
 import type {
+  AdditionalSystemRecord,
+  AdminAdditionalSystemItem,
   AppVersion,
-  AppUser,
   DefaultCredentialAuditRecord,
   DemoRequest,
   DemoSystemActivity,
+  DiscoveredDeviceRecord,
   DeviceRegistrationLicense,
   RegisterDeviceInput,
   RegisterDeviceResult,
   RegisterBusinessInput,
   RegisteredBusiness,
   RegisteredBusinessDetails,
-  RegisteredSystem,
   ReviewedDemoRequest,
   UpdateRegisteredBusinessInput,
   UpdateRegisteredBusinessAmcInput,
-  UpdateUserInput,
+  UpdateRegisteredBusinessZatcaInput,
   VersionControlSettings,
   VersionModulePolicy,
 } from './types';
@@ -48,14 +49,6 @@ async function request<T>(
     throw new Error(message);
   }
   return payload as T;
-}
-
-export async function getUsers(user: User): Promise<AppUser[]> {
-  return request('/api/admin/users', user);
-}
-
-export async function getRegisteredSystems(user: User): Promise<RegisteredSystem[]> {
-  return request('/api/admin/registered-systems', user);
 }
 
 export async function getDefaultCredentialAudit(user: User): Promise<DefaultCredentialAuditRecord[]> {
@@ -156,6 +149,17 @@ export async function updateRegisteredBusinessAmc(
   });
 }
 
+export async function updateRegisteredBusinessZatca(
+  user: User,
+  businessId: string,
+  input: UpdateRegisteredBusinessZatcaInput
+): Promise<UpdateRegisteredBusinessZatcaInput> {
+  return request(`/api/admin/registered-businesses/${encodeURIComponent(businessId)}/zatca`, user, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function addRegisteredSystemCode(
   user: User,
   businessId: string,
@@ -191,19 +195,53 @@ export async function removeRegisteredSystemCode(
   );
 }
 
-export async function updateUser(
-  user: User,
-  uid: string,
-  input: UpdateUserInput
-): Promise<AppUser> {
-  return request(`/api/admin/users/${encodeURIComponent(uid)}`, user, {
-    method: 'PUT',
-    body: JSON.stringify(input),
-  });
+export async function getAllAdditionalSystems(
+  user: User
+): Promise<AdminAdditionalSystemItem[]> {
+  return request('/api/admin/additional-systems', user);
 }
 
-export async function deleteUser(user: User, uid: string): Promise<void> {
-  await request(`/api/admin/users/${encodeURIComponent(uid)}`, user, { method: 'DELETE' });
+export async function addAdditionalSystem(
+  user: User,
+  businessId: string,
+  input: { clientSystemCode: string; terminalName?: string; primarySystemCode?: string }
+): Promise<{ additionalSystem: AdditionalSystemRecord; activationKey: string }> {
+  return request(
+    `/api/admin/registered-businesses/${encodeURIComponent(businessId)}/additional-systems`,
+    user,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function updateAdditionalSystem(
+  user: User,
+  businessId: string,
+  clientSystemCode: string,
+  input: { action: 'approve' | 'block' | 'unblock' | 'regenerate-key'; terminalName?: string }
+): Promise<{ additionalSystem: AdditionalSystemRecord; activationKey?: string }> {
+  return request(
+    `/api/admin/registered-businesses/${encodeURIComponent(businessId)}/additional-systems/${encodeURIComponent(clientSystemCode)}`,
+    user,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function removeAdditionalSystem(
+  user: User,
+  businessId: string,
+  clientSystemCode: string
+): Promise<void> {
+  await request(
+    `/api/admin/registered-businesses/${encodeURIComponent(businessId)}/additional-systems/${encodeURIComponent(clientSystemCode)}`,
+    user,
+    { method: 'DELETE' }
+  );
 }
 
 export async function getDemoRequests(user: User): Promise<DemoRequest[]> {
@@ -229,6 +267,11 @@ export async function getBlockedSystemCodes(user: User): Promise<string[]> {
   return result.blockedSystemCodes;
 }
 
+export async function getDiscoveredDevices(user: User): Promise<DiscoveredDeviceRecord[]> {
+  const result = await request<{ devices: DiscoveredDeviceRecord[] }>('/api/admin/devices/discovered', user);
+  return result.devices;
+}
+
 export async function blockDeviceSystem(user: User, systemCode: string): Promise<void> {
   await request(`/api/admin/devices/${encodeURIComponent(systemCode)}/block`, user, {
     method: 'POST',
@@ -238,17 +281,6 @@ export async function blockDeviceSystem(user: User, systemCode: string): Promise
 export async function unblockDeviceSystem(user: User, systemCode: string): Promise<void> {
   await request(`/api/admin/devices/${encodeURIComponent(systemCode)}/block`, user, {
     method: 'DELETE',
-  });
-}
-
-export async function convertDemoSystemToRegistered(
-  user: User,
-  requestId: string,
-  input: { appVersion: AppVersion; username: string; password: string }
-): Promise<{ systemCode: string; appVersion: AppVersion; username: string; registrationKey: string }> {
-  return request(`/api/admin/demo-requests/${encodeURIComponent(requestId)}/convert`, user, {
-    method: 'POST',
-    body: JSON.stringify(input),
   });
 }
 
@@ -286,6 +318,7 @@ export async function deleteDemoSystemData(
   deletedRegisteredSystems: number;
   deletedLoginEvents: number;
   deletedTelemetryRecords: number;
+  deletedAdditionalSystems: number;
   authAccountsDeleted: number;
 }> {
   return request(`/api/admin/demo-requests/${encodeURIComponent(requestId)}/system-data`, user, {

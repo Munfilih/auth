@@ -9,6 +9,7 @@ import {
   Lock,
   Sparkles,
 } from 'lucide-react';
+import { AptLogoMark } from '../components/AptLogoMark';
 
 const { Title, Text } = Typography;
 
@@ -96,17 +97,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 style={{
                   width: 52,
                   height: 52,
-                  borderRadius: 14,
-                  background: 'linear-gradient(135deg, #7c3aed 0%, #a855f7 100%)',
-                  color: '#ffffff',
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  boxShadow: '0 8px 24px rgba(124, 58, 237, 0.35)',
+                  boxShadow: '0 8px 24px rgba(10, 75, 217, 0.35)',
+                  borderRadius: 14,
                   marginBottom: 24,
                 }}
               >
-                <ShieldCheck size={28} />
+                <AptLogoMark size={52} radius={14} />
               </div>
 
               <div className="login-brand-copy">

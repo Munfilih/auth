@@ -29,8 +29,13 @@ import {
   Pause,
   Play,
   Minus,
+  Monitor,
+  Ban,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import type {
+  AdditionalSystemRecord,
   AppVersion,
   RegisteredBusinessDetails,
   RegisteredBusinessSystemCode,
@@ -79,6 +84,12 @@ interface BusinessDetailPageProps {
   onAddSystemCode: (code: string) => Promise<void>;
   onChangeSystemCode: (currentCode: string, newCode: string) => Promise<void>;
   onRemoveSystemCode: (code: string) => Promise<void>;
+  onAddAdditionalSystem: (input: { clientSystemCode: string; terminalName?: string }) => Promise<{ activationKey: string }>;
+  onUpdateAdditionalSystem: (
+    clientSystemCode: string,
+    input: { action: 'approve' | 'block' | 'unblock' | 'regenerate-key'; terminalName?: string }
+  ) => Promise<{ activationKey?: string }>;
+  onRemoveAdditionalSystem: (clientSystemCode: string) => Promise<void>;
 }
 
 export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
@@ -93,6 +104,9 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
   onAddSystemCode,
   onChangeSystemCode,
   onRemoveSystemCode,
+  onAddAdditionalSystem,
+  onUpdateAdditionalSystem,
+  onRemoveAdditionalSystem,
 }) => {
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [versionModalOpen, setVersionModalOpen] = useState(false);
@@ -112,6 +126,12 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
   const [removeCodeModalOpen, setRemoveCodeModalOpen] = useState(false);
   const [codeToRemove, setCodeToRemove] = useState('');
   const [removeConfirmInput, setRemoveConfirmInput] = useState('');
+
+  // Linked Additional LAN Systems state
+  const [addAdditionalOpen, setAddAdditionalOpen] = useState(false);
+  const [additionalCodeInput, setAdditionalCodeInput] = useState('');
+  const [additionalNameInput, setAdditionalNameInput] = useState('');
+  const [issuedAdditionalKey, setIssuedAdditionalKey] = useState<{ code: string; key: string } | null>(null);
 
   const handleCopyDetails = async () => {
     try {
@@ -565,6 +585,7 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
         style={{
           borderRadius: 12,
           border: '1px solid #e2e8f0',
+          marginBottom: 20,
         }}
         bodyStyle={{ padding: 0 }}
       >
@@ -577,6 +598,248 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
           locale={{ emptyText: 'No terminal system codes registered yet' }}
         />
       </Card>
+
+      {/* Linked Additional Systems (LAN Multi-Terminal Connections) */}
+      {!business.legacy && (
+        <Card
+          title={
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Monitor size={16} color="#0284c7" />
+                <div>
+                  <span style={{ fontSize: 14, fontWeight: 600, display: 'block' }}>
+                    Linked Additional Systems — LAN Terminals ({(business.additionalSystems || []).length})
+                  </span>
+                  <span style={{ fontSize: 12, color: '#64748b', fontWeight: 400 }}>
+                    Register each additional LAN counter PC by its hardware System Code to issue its 16-digit activation key.
+                  </span>
+                </div>
+              </div>
+              <Button
+                type="primary"
+                size="small"
+                icon={<Plus size={14} />}
+                onClick={() => {
+                  setAdditionalCodeInput('');
+                  setAdditionalNameInput('');
+                  setIssuedAdditionalKey(null);
+                  setAddAdditionalOpen(true);
+                }}
+                disabled={busy || business.onHold}
+              >
+                Add Additional System
+              </Button>
+            </div>
+          }
+          style={{
+            borderRadius: 12,
+            border: '1px solid #e2e8f0',
+          }}
+          bodyStyle={{ padding: 0 }}
+        >
+          {issuedAdditionalKey && (
+            <div style={{ padding: '12px 16px', background: '#f0fdf4', borderBottom: '1px solid #bbf7d0' }}>
+              <Space wrap align="center">
+                <Text strong style={{ color: '#166534' }}>
+                  Additional System Key for {issuedAdditionalKey.code}:
+                </Text>
+                <code style={{ fontSize: 15, fontWeight: 700, color: '#15803d', background: '#fff', padding: '2px 10px', borderRadius: 6, border: '1px solid #86efac' }}>
+                  {issuedAdditionalKey.key}
+                </code>
+                <Button size="small" icon={<Copy size={13} />} onClick={() => void handleCopyKey(issuedAdditionalKey.key)}>
+                  Copy Key
+                </Button>
+              </Space>
+            </div>
+          )}
+          <Table<AdditionalSystemRecord>
+            dataSource={business.additionalSystems || []}
+            rowKey="clientSystemCode"
+            pagination={false}
+            size="middle"
+            locale={{ emptyText: 'No additional LAN systems linked yet' }}
+            columns={[
+              {
+                title: 'Client System Code',
+                dataIndex: 'clientSystemCode',
+                key: 'clientSystemCode',
+                render: (code: string) => (
+                  <code style={{ fontSize: 13, fontWeight: 700, color: '#0369a1' }}>{code}</code>
+                ),
+              },
+              {
+                title: 'Counter / Terminal Name',
+                dataIndex: 'terminalName',
+                key: 'terminalName',
+                render: (name: string) => <span style={{ fontWeight: 500 }}>{name || '—'}</span>,
+              },
+              {
+                title: 'Status',
+                dataIndex: 'status',
+                key: 'status',
+                width: 155,
+                render: (status: AdditionalSystemRecord['status']) => {
+                  const color =
+                    status === 'active'
+                      ? 'green'
+                      : status === 'blocked'
+                        ? 'red'
+                        : status === 'pending_activation'
+                          ? 'blue'
+                          : 'gold';
+                  const label =
+                    status === 'active'
+                      ? 'Active'
+                      : status === 'blocked'
+                        ? 'Blocked'
+                        : status === 'pending_activation'
+                          ? 'Awaiting Key Entry'
+                          : 'Pending Approval';
+                  return <Tag color={color}>{label}</Tag>;
+                },
+              },
+              {
+                title: '16-Digit Key',
+                dataIndex: 'activationKey',
+                key: 'activationKey',
+                render: (key?: string) =>
+                  key ? (
+                    <Space size={6}>
+                      <code style={{ fontSize: 12, fontWeight: 600, color: '#475569' }}>{key}</code>
+                      <Button size="small" type="text" icon={<Copy size={12} />} onClick={() => void handleCopyKey(key)} />
+                    </Space>
+                  ) : (
+                    <span style={{ fontSize: 12, color: '#94a3b8' }}>Not issued yet</span>
+                  ),
+              },
+              {
+                title: 'Activated On',
+                dataIndex: 'activatedAt',
+                key: 'activatedAt',
+                render: (date: string | null) => (
+                  <span style={{ fontSize: 12, color: '#64748b' }}>{formatDate(date)}</span>
+                ),
+              },
+              {
+                title: 'Actions',
+                key: 'actions',
+                align: 'right',
+                render: (_: unknown, record: AdditionalSystemRecord) => (
+                  <Space size={4}>
+                    {record.status === 'pending' && (
+                      <Button
+                        type="primary"
+                        size="small"
+                        icon={<CheckCircle2 size={13} />}
+                        disabled={busy}
+                        onClick={async () => {
+                          const res = await onUpdateAdditionalSystem(record.clientSystemCode, { action: 'approve' });
+                          if (res.activationKey) {
+                            setIssuedAdditionalKey({ code: record.clientSystemCode, key: res.activationKey });
+                          }
+                        }}
+                      >
+                        Approve
+                      </Button>
+                    )}
+                    {record.status !== 'pending' && (
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<RefreshCw size={13} />}
+                        disabled={busy}
+                        onClick={async () => {
+                          const res = await onUpdateAdditionalSystem(record.clientSystemCode, { action: 'regenerate-key' });
+                          if (res.activationKey) {
+                            setIssuedAdditionalKey({ code: record.clientSystemCode, key: res.activationKey });
+                          }
+                        }}
+                      >
+                        New Key
+                      </Button>
+                    )}
+                    {record.status === 'blocked' ? (
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<Play size={13} />}
+                        disabled={busy}
+                        onClick={() => void onUpdateAdditionalSystem(record.clientSystemCode, { action: 'unblock' })}
+                      >
+                        Unblock
+                      </Button>
+                    ) : (
+                      <Button
+                        type="text"
+                        size="small"
+                        danger
+                        icon={<Ban size={13} />}
+                        disabled={busy}
+                        onClick={() => void onUpdateAdditionalSystem(record.clientSystemCode, { action: 'block' })}
+                      >
+                        Block
+                      </Button>
+                    )}
+                    <Popconfirm
+                      title="Remove this additional LAN system?"
+                      description="This counter PC will lose access to the store's Primary Server on next sync."
+                      onConfirm={() => void onRemoveAdditionalSystem(record.clientSystemCode)}
+                      okText="Remove"
+                      okButtonProps={{ danger: true }}
+                      cancelText="Cancel"
+                    >
+                      <Button type="text" size="small" danger icon={<Trash2 size={13} />} disabled={busy} />
+                    </Popconfirm>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      )}
+
+      {/* Add Additional LAN System Modal */}
+      <Modal
+        title="Register Additional System (LAN Counter PC)"
+        open={addAdditionalOpen}
+        onOk={async () => {
+          const code = additionalCodeInput.trim().toUpperCase();
+          if (!code) return;
+          const result = await onAddAdditionalSystem({
+            clientSystemCode: code,
+            terminalName: additionalNameInput.trim() || undefined,
+          });
+          setIssuedAdditionalKey({ code, key: result.activationKey });
+          setAddAdditionalOpen(false);
+        }}
+        onCancel={() => setAddAdditionalOpen(false)}
+        confirmLoading={busy}
+        okText="Approve & Generate Key"
+        destroyOnClose
+      >
+        <Space direction="vertical" size={14} style={{ display: 'flex', marginTop: 12 }}>
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            Enter the 12-digit or legacy 10-digit numeric System Code shown on the additional PC's connection screen. A 16-digit activation key will be generated immediately.
+          </Text>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>Additional System Code</Text>
+            <Input
+              placeholder="e.g. 123456789012"
+              value={additionalCodeInput}
+              onChange={(e) => setAdditionalCodeInput(e.target.value)}
+              autoFocus
+            />
+          </div>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>Counter / Terminal Label (optional)</Text>
+            <Input
+              placeholder="e.g. Counter 2, Back Office, Warehouse PC"
+              value={additionalNameInput}
+              onChange={(e) => setAdditionalNameInput(e.target.value)}
+            />
+          </div>
+        </Space>
+      </Modal>
 
       {/* Edit Business Modal */}
       <BusinessEditModal
@@ -667,10 +930,10 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
       >
         <div style={{ marginTop: 12 }}>
           <Text type="secondary" style={{ fontSize: 13, display: 'block', marginBottom: 12 }}>
-            Enter the 10-digit or standard APT hardware system code for the new POS device.
+            Enter a 12-digit, legacy 10-digit, or standard APT hardware system code for the new POS device.
           </Text>
           <Input
-            placeholder="e.g. 1029384756 or APT-XXXX-XXXX-XXXX"
+            placeholder="e.g. 123456789012, 1029384756, or APT-XXXX-XXXX-XXXX"
             value={newCodeInput}
             onChange={(e) => setNewCodeInput(e.target.value)}
             onPressEnter={handleAddCodeSubmit}
