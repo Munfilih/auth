@@ -5,6 +5,8 @@ export type DemoScreenType = 'pos' | 'rpos' | 'erp' | 'flyerp';
 export const APP_MODULES = [
   { id: 'register', label: 'Counter' },
   { id: 'inventory', label: 'Inventory' },
+  { id: 'barcode-print', label: 'Barcode Printing' },
+  { id: 'warranty', label: 'Warranty & Claims' },
   { id: 'purchases', label: 'Purchases' },
   { id: 'purchase-history', label: 'Purchase History' },
   { id: 'purchase-return-register', label: 'Purchase Returns' },
@@ -26,6 +28,7 @@ export const APP_MODULES = [
   { id: 'salary-process', label: 'Salary Process' },
   { id: 'shift', label: 'Shift' },
   { id: 'files', label: 'Files' },
+  { id: 'zatca', label: 'E-Invoicing (ZATCA)' },
   { id: 'settings', label: 'Settings' },
 ] as const;
 

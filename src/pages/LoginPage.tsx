@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Input, Button, Alert, Typography, Divider } from 'antd';
+import { Input, Button, Alert, Typography } from 'antd';
 import {
   ShieldCheck,
   Building2,
@@ -16,7 +16,6 @@ const { Title, Text } = Typography;
 interface LoginPageProps {
   adminUsername: string;
   onLogin: (password: string) => Promise<void>;
-  onGoogleLogin: () => Promise<void>;
   loginBusy: boolean;
   loginError: string;
 }
@@ -24,7 +23,6 @@ interface LoginPageProps {
 export const LoginPage: React.FC<LoginPageProps> = ({
   adminUsername,
   onLogin,
-  onGoogleLogin,
   loginBusy,
   loginError,
 }) => {
@@ -233,29 +231,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               Sign In Securely
             </Button>
           </form>
-
-          <Divider style={{ margin: '22px 0 18px 0', fontSize: 12, color: '#94a3b8' }}>
-            or continue with
-          </Divider>
-
-          <Button
-            size="large"
-            block
-            style={{
-              height: 44,
-              borderColor: '#e2e8f0',
-              fontWeight: 500,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 8,
-            }}
-            onClick={onGoogleLogin}
-            loading={loginBusy}
-          >
-            <span style={{ fontWeight: 700, color: '#4285F4', fontSize: 16 }}>G</span>
-            Sign in with Google
-          </Button>
 
           <div style={{ marginTop: 24, textAlign: 'center' }}>
             <Text type="secondary" style={{ fontSize: 11 }}>

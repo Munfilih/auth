@@ -188,7 +188,6 @@ export default function AdminPortal() {
     authChecking,
     loginError,
     handleLogin,
-    handleGoogleLogin,
     handleLogout,
   } = usePortalAuth({
     onAuthenticated: handleAuthenticated,
@@ -914,7 +913,6 @@ export default function AdminPortal() {
         <LoginPage
           adminUsername={adminUsername}
           onLogin={handleLogin}
-          onGoogleLogin={handleGoogleLogin}
           loginBusy={loginBusy}
           loginError={loginError}
         />

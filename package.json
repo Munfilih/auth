@@ -12,12 +12,13 @@
     "start:api": "tsx server.ts"
   },
   "dependencies": {
+    "antd": "^5.24.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "firebase": "10.14.1",
     "firebase-admin": "12.7.0",
     "lucide-react": "^0.546.0",
-    "antd": "^5.24.0",
+    "nodemailer": "^10.6.3",
     "react": "^19.0.1",
     "react-dom": "^19.0.1"
   },
@@ -25,6 +26,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "@types/express": "^5.0.0",
     "@types/node": "^22.14.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.0.1",
     "@types/react-dom": "^19.0.1",
     "@vitejs/plugin-react": "^4.3.4",
