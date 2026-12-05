@@ -7,7 +7,7 @@ import type {
 } from '../src/types';
 import { PortalRequestError } from './crypto';
 
-const VERSION_CONTROL_SCHEMA_VERSION = 5;
+const VERSION_CONTROL_SCHEMA_VERSION = 4;
 const MODULES_ADDED_IN_VERSION_2: AppModuleId[] = [
   'sales-order',
   'sales-quotation',
@@ -20,11 +20,6 @@ const MODULES_ADDED_IN_VERSION_2: AppModuleId[] = [
 ];
 const MODULES_ADDED_IN_VERSION_3: AppModuleId[] = ['sales'];
 const MODULES_ADDED_IN_VERSION_4: AppModuleId[] = ['settings'];
-const MODULES_ADDED_IN_VERSION_5: AppModuleId[] = [
-  'barcode-print',
-  'warranty',
-  'zatca',
-];
 
 function toIsoDate(value: unknown): string | null {
   return value instanceof Timestamp ? value.toDate().toISOString() : null;
@@ -77,14 +72,20 @@ export async function getVersionControlSettings(
       ? data.moduleSchemaVersion
       : 1;
   const parseAllowedModules = (value: unknown) => {
-    const parsedModules = parseModuleList(value);
+    const rawList = Array.isArray(value) ? value : [];
+    const parsedModules = rawList
+      .map((module) =>
+        typeof module === 'string'
+          ? APP_MODULES.find((known) => known.id === module)?.id
+          : undefined
+      )
+      .filter((id): id is AppModuleId => Boolean(id));
     return [
       ...new Set([
         ...parsedModules,
         ...(storedSchemaVersion < 2 ? MODULES_ADDED_IN_VERSION_2 : []),
         ...(storedSchemaVersion < 3 ? MODULES_ADDED_IN_VERSION_3 : []),
         ...(storedSchemaVersion < 4 ? MODULES_ADDED_IN_VERSION_4 : []),
-        ...(storedSchemaVersion < 5 ? MODULES_ADDED_IN_VERSION_5 : []),
       ]),
     ];
   };
